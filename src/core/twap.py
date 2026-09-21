@@ -11,10 +11,22 @@ The contract therefore pays "average of the last minute > average of the minute 
 start", not "spot at expiry > spot at start". Booking against point prices put the wrong
 outcome on 14 of 83 settlements in one session.
 """
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from typing import Optional, Sequence, Tuple
 
 WINDOW_SEC = 60.0
+# The TWAP rules apply to cycles starting at or after 2026-08-07 00:00 UTC (bisected on
+# Gamma: 23:55 on Aug 6 is the last cycle on point prices). Before that, strike and
+# settlement were the first oracle print at or after the boundary (57/61 official outcomes
+# on May data, vs 54/61 for the TWAP).
+TWAP_SINCE = 1_786_060_800.0
+
+
+def _point_price(ticks, t: float, times=None) -> Optional[float]:
+    if times is None:
+        times = [x for x, _ in ticks]
+    i = bisect_left(times, t)
+    return ticks[i][1] if i < len(times) else None
 
 
 def oracle_twap(ticks: Sequence[Tuple[float, float]], t0: float, t1: float,
@@ -48,11 +60,15 @@ def oracle_twap(ticks: Sequence[Tuple[float, float]], t0: float, t1: float,
 
 def strike_price(ticks, cycle_start: float, times=None) -> Optional[float]:
     """The official priceToBeat: the oracle TWAP over the minute before the cycle starts."""
+    if cycle_start < TWAP_SINCE:
+        return _point_price(ticks, cycle_start, times)
     return oracle_twap(ticks, cycle_start - WINDOW_SEC, cycle_start, times)
 
 
 def settlement_price(ticks, expiry: float, times=None) -> Optional[float]:
     """The price the cycle resolves on: the oracle TWAP over the minute before expiry."""
+    if expiry <= TWAP_SINCE:
+        return _point_price(ticks, expiry, times)
     return oracle_twap(ticks, expiry - WINDOW_SEC, expiry, times)
 
 
@@ -93,8 +109,10 @@ if __name__ == "__main__":
     assert oracle_twap([(50.0, 1.0)], 0.0, 60.0) is None
 
     # Strike and settlement are the same window convention.
-    assert strike_price(step, 60.0) == oracle_twap(step, 0.0, 60.0)
-    assert settlement_price(step, 60.0) == oracle_twap(step, 0.0, 60.0)
+    t = TWAP_SINCE
+    step2 = [(t + a, p) for a, p in step]
+    assert strike_price(step2, t + 60.0) == oracle_twap(step2, t, t + 60.0)
+    assert settlement_price(step2, t + 60.0) == oracle_twap(step2, t, t + 60.0)
 
     # Continuity of the effective horizon at the start of the final minute.
     _, a = contract_terms(100.0, 100.0, 60.0, None)
@@ -105,4 +123,9 @@ if __name__ == "__main__":
     k_eff, _ = contract_terms(100.0, 100.0, 30.0, 104.0)
     assert k_eff < 100.0, k_eff        # (100 - 0.5*104)/0.5 = 96
     assert abs(k_eff - 96.0) < 1e-9
+    # Before the switch, strike and settlement are point prices at the boundary.
+    old = [(0.0, 100.0), (30.0, 110.0), (61.0, 120.0)]
+    assert strike_price(old, 60.0) == 120.0 and settlement_price(old, 60.0) == 120.0
+    new = [(TWAP_SINCE - 90, 100.0), (TWAP_SINCE - 30, 110.0)]
+    assert strike_price(new, TWAP_SINCE) == 105.0
     print("[OK] twap, strike/settlement convention, and contract terms")

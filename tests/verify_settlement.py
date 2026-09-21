@@ -9,7 +9,7 @@ missing. The reconciliation step covers what the reconstruction cannot.
     PYTHONPATH=. uv run python tests/verify_settlement.py
 """
 from config.settings import SystemConfig
-from src.core.twap import contract_terms, oracle_twap, settlement_price, strike_price
+from src.core.twap import TWAP_SINCE, contract_terms, oracle_twap, settlement_price, strike_price
 from src.execution.clients import MockExecutionClient
 from src.execution.shadow_book import ShadowOrderBook
 
@@ -33,7 +33,7 @@ def main():
     # 1. A spike in the final seconds must not decide the outcome on its own. This is the
     #    case reported live: spot jumped above the strike just before expiry while the
     #    market priced Up at 1%, because the minute's average never got there.
-    start, expiry = 1_000.0, 1_300.0
+    start, expiry = TWAP_SINCE + 1_000.0, TWAP_SINCE + 1_300.0
     ticks = [(start - 90, 100.0)]                     # strike window flat at 100
     ticks += [(expiry - 60 + i, 99.0) for i in range(55)]   # most of the last minute below
     ticks += [(expiry - 5, 110.0)]                    # late spike above

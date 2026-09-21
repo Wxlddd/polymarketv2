@@ -16,7 +16,7 @@ from src.execution.clients import MockExecutionClient
 from src.execution.engine import ExecutionEngine
 from src.execution.divergence_filter import DivergenceVelocityFilter
 from src.logging.recorder import DataRecorder
-from src.core.twap import strike_price as twap_strike, settlement_price as twap_settlement, contract_terms, oracle_twap
+from src.core.twap import strike_price as twap_strike, settlement_price as twap_settlement, contract_terms, oracle_twap, TWAP_SINCE
 
 logger = logging.getLogger("BacktestRunner")
 
@@ -347,7 +347,8 @@ class BacktestRunner:
             if should_eval:
                 realized = (oracle_twap(oracle_ticks, current_expiry - 60.0, t, oracle_times)
                             if tau_sec < 60.0 else None)
-                k_eff, tau_eff = contract_terms(active_strike, spot, tau_sec, realized)
+                k_eff, tau_eff = (contract_terms(active_strike, spot, tau_sec, realized)
+                                  if current_expiry > TWAP_SINCE else (active_strike, tau_sec))
                 p_yes_raw = strategy.get_probability(MarketContext(
                     timestamp=t, spot_price=spot, strike_price=k_eff, tau_seconds=tau_eff,
                     volatility=vol, ofi=ofi, bids_l2=[], asks_l2=[]))
