@@ -34,7 +34,7 @@ def main():
     #    case reported live: spot jumped above the strike just before expiry while the
     #    market priced Up at 1%, because the minute's average never got there.
     start, expiry = TWAP_SINCE + 1_000.0, TWAP_SINCE + 1_300.0
-    ticks = [(start - 90, 100.0)]                     # strike window flat at 100
+    ticks = [(start - 90 + i, 100.0) for i in range(91)]   # strike window flat at 100, one print a second
     ticks += [(expiry - 60 + i, 99.0) for i in range(55)]   # most of the last minute below
     ticks += [(expiry - 5, 110.0)]                    # late spike above
     k = strike_price(ticks, start)

@@ -195,39 +195,19 @@ def build_dashboard(
         f"{shadow_book.smoothed_ofi:+.1f}"
     )
     
-    # Extract divergence filter stats
-    div_filter = None
-    if orchestrator and hasattr(orchestrator, "divergence_filter"):
-        div_filter = orchestrator.divergence_filter
-    elif engine and hasattr(engine, "divergence_filter"):
-        div_filter = getattr(engine, "divergence_filter", None)
-        
-    last_div = div_filter.last_divergence if div_filter is not None else 0.0
-    last_vel = div_filter.last_velocity if div_filter is not None else 0.0
-    last_acc = div_filter.last_acceleration if div_filter is not None else 0.0
-    last_scale = div_filter.last_scale if div_filter is not None else 1.0
-    
     # Active contract details description
     status_text = Text()
     status_text.append(f"  Active Slug: {market_manager.current_slug or '—'}\n", style="dim")
     status_text.append(f"  Active Condition: {market_manager.condition_id or '—'}\n", style="dim")
     status_text.append(f"  Calibrated Volatility: {vol:.2%}  |  Smoothed OFI: {shadow_book.smoothed_ofi:+.1f}\n", style="dim")
     
-    # Divergence stats formatting
-    div_pct = last_div * 100
-    vel_pts = last_vel * 100
-    scale_color = "green" if last_scale >= 0.9 else "yellow" if last_scale > 0.0 else "red"
-    status_text.append("  Divergence Metrics: ", style="bold dim")
-    status_text.append(f"Current: {div_pct:+.2f}%", style="cyan")
-    status_text.append(" | ", style="dim")
-    status_text.append(f"Velocity: {vel_pts:+.3f} pts/s", style="magenta")
-    status_text.append(" | ", style="dim")
-    status_text.append(f"Acceleration: {last_acc:+.5f}", style="dim")
-    status_text.append(" | ", style="dim")
-    status_text.append("Kelly Scale: ", style="dim")
-    status_text.append(f"{last_scale:.1%}", style=f"bold {scale_color}")
-    status_text.append("\n")
-    
+    router = engine.execution_router if engine else None
+    if router is not None:
+        p_sig = router.last_p
+        status_text.append("  Last-minute rule: ", style="bold dim")
+        status_text.append(f"p={p_sig:.3f}" if p_sig is not None else "outside the final minute", style="cyan")
+        status_text.append(f" | edge > {router.edge:.2f} | entries {router.entries}/{router.max_entries}\n", style="dim")
+
     body_layout = Layout()
     body_layout.split_column(
         Layout(mkt_table, size=4),

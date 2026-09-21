@@ -15,9 +15,8 @@ from src.strategies.factory import StrategyFactory
 from src.execution.shadow_book import ShadowOrderBook
 from src.execution.clients import MockExecutionClient
 from src.execution.engine import ExecutionEngine
-from src.execution.divergence_filter import DivergenceVelocityFilter
 from src.core.keep_awake import keep_awake
-from src.core.twap import strike_price as twap_strike, settlement_price as twap_settlement, contract_terms, oracle_twap
+from src.core.twap import strike_price as twap_strike, settlement_price as twap_settlement, contract_terms, oracle_twap, last_minute_probability
 from src.logging.recorder import DataRecorder
 from src.ui.dashboard import run_terminal_dashboard
 from src.ui.web_server import WebServer
@@ -75,9 +74,7 @@ class LiveOrchestrator:
         self.shadow_book = ShadowOrderBook()
         self.strategy = StrategyFactory.get_strategy(config.STRATEGY_NAME, config)
         self.client = MockExecutionClient(config, self.recorder, self.shadow_book)
-        self.divergence_filter = DivergenceVelocityFilter(config)
-        self.engine = ExecutionEngine(self.strategy, self.client, config)
-        self.engine.divergence_filter = self.divergence_filter
+        self.engine = ExecutionEngine(self.client, config)
         self.strike_manager: Optional[StrikeManager] = None
         self.waiting_for_first_rollover = False
         self.total_trades = 0
@@ -98,10 +95,6 @@ class LiveOrchestrator:
         }
         self._tick_count_tps = 0
         self._last_tps_time = time.time()
-        self._current_active_orders = {
-            "bid": None, # dict or None: {"price": P, "qty": Q, "queue_ahead": qa, "prev_depth": pd}
-            "ask": None  # dict or None: {"price": P, "qty": Q, "queue_ahead": qa, "prev_depth": pd}
-        }
         # Minimum interval (seconds) between full shadow-book resets to prevent
         # CLOB reconnect bursts from triggering multiple independent snapshot fills.
         self._last_snapshot_ts: float = 0.0
@@ -497,19 +490,12 @@ class LiveOrchestrator:
             "latest_decision": decision,
             "pos_qty_yes": pos_qty_yes,
             "pos_qty_no": pos_qty_no,
-            "divergence": self.divergence_filter.last_divergence,
-            "divergence_velocity": self.divergence_filter.last_velocity,
-            "divergence_acceleration": self.divergence_filter.last_acceleration,
-            "divergence_scale": self.divergence_filter.last_scale,
-            # The bot's own resting quotes: what a maker actually needs to watch.
-            # Their midpoint is the reservation price and their half-width is delta.
-            "quote_bid": router.active_bid_price or None,
-            "quote_bid_qty": router.active_bid_qty or None,
-            "quote_ask": router.active_ask_price or None,
-            "quote_ask_qty": router.active_ask_qty or None,
-            # Effective cap for this book, not the configured ceiling.
-            "max_inventory": router.effective_max_inventory(),
-            "exit_depth": router.exit_depth_ewma,
+            # The last-minute rule: its probability (None outside the final minute),
+            # the edge it needs over the touch, and how many entries this cycle used.
+            "p_signal": router.last_p,
+            "signal_edge": router.edge,
+            "entries": router.entries,
+            "max_entries": router.max_entries,
             "hft_metrics": hft_payload
         }
         self.web_server.update_state(state)
@@ -548,44 +534,11 @@ class LiveOrchestrator:
             })
 
     def _print_callback(self, price: float, size: float, side: str, exchange_ts: Optional[float]) -> None:
-        """Every YES trade print: recorded, and used to fill our resting quotes.
-
-        A maker can only be filled by volume that actually traded, so this is what grants
-        fills. The book feed only maintains queue position.
-        """
+        """Every YES trade print is recorded: it is the only ground truth for what traded."""
         if not self.is_running:
             return
         t_now = time.time()
         self.recorder.record_print(t_now, price, size, side, exchange_ts)
-        if self.strike_manager is None or self.waiting_for_first_rollover:
-            return
-        context_state = {"timestamp": t_now,
-                         "strike_price": self.strike_manager.presumed_strike,
-                         "volatility": self.strategy.vol_calibrator.calculate_volatility(
-                             self.config.merton.DEFAULT_SIGMA)}
-        asyncio.create_task(self._apply_print_fills(price, size, side, context_state))
-
-    async def _apply_print_fills(self, price: float, size: float, side: str,
-                                 context_state: Dict[str, Any]) -> None:
-        try:
-            fills = await self.client.process_print(price, size, side, context_state)
-        except Exception as e:
-            self.log_message("error", f"[PrintFill] {e}")
-            return
-        for result in fills:
-            if not result.get("success"):
-                continue
-            self.total_trades += 1
-            self.recorder.record_signal(
-                timestamp=context_state["timestamp"],
-                spot_price=self.spot_feed.price or 0.0,
-                strike=context_state["strike_price"] or 0.0,
-                model_prob=getattr(self, "_smoothed_p_yes", None) or 0.0,
-                implied_prob=result["price"],
-                kelly_size=result["qty"],
-                status="MAKER_FILL_BUY" if "BUY" in result["side"] else "MAKER_FILL_SELL")
-            self.log_message("info",
-                             f"[MAKER FILL] {result['side']} {result['qty']:.1f} @ {result['price']:.4f}")
 
     async def _clob_callback(self, bids: List[Tuple[float, float]], asks: List[Tuple[float, float]], is_snapshot: bool) -> None:
         """Callback triggered on each CLOB Order book tick arrival."""
@@ -794,68 +747,22 @@ class LiveOrchestrator:
         
         p_mkt = self._get_market_implied_price(p_yes)
         
-        # Update divergence filter on every tick
-        if p_yes is not None and p_mkt is not None:
-            self.divergence_filter.get_scale(p_yes, p_mkt, t_now)
-
-        # Evaluate Trade Sizing and Execution
-        
-        # 1. Process market data through client to detect limit order fills
+        # Last-minute rule: priced off the oracle alone, exactly as backtested.
         context_state = {"timestamp": t_now, "strike_price": active_strike}
-        fills = await self.client.process_market_data(context.bids_l2, context.asks_l2, context_state)
-        
-        for result in fills:
-            if result.get("success"):
-                instr = result.get("instruction")
-                if instr:
-                    self.total_trades += 1
-                    self.hft_metrics["volume_executed"] += result["qty"]
-                    
-                    self.hft_metrics["pending_mtm_trades"].append({
-                        "timestamp": t_now,
-                        "side": result["side"],
-                        "exec_price": result["price"],
-                        "mtm_1s": None,
-                        "mtm_5s": None,
-                        "mtm_15s": None
-                    })
-                    
-                    p_mkt_fill = self._get_market_implied_price(p_yes)
-                    status_str = "MAKER_FILL_BUY" if "BUY" in result["side"] else "MAKER_FILL_SELL"
-                    self.recorder.record_signal(
-                        timestamp=t_now,
-                        spot_price=spot,
-                        strike=active_strike,
-                        model_prob=p_yes,
-                        implied_prob=p_mkt_fill if p_mkt_fill is not None else p_yes,
-                        kelly_size=result["qty"],
-                        status=status_str
-                    )
-                    
-                    self.log_message("info", f"[MAKER FILL] {result['side']} filled at {result['price']:.4f} | Size: {result['qty']:.2f}")
-                    if self.web_server:
-                        self.web_server.broadcast_message({
-                            "type": "trade_signal",
-                            "signal": {"side": result["side"], "size": result["qty"], "vwap": result["price"], "ev": 0.0}
-                        })
-        
-        # 2. Generate and process new quoting instructions. The router gets the raw
-        #    probability already computed above (one pricing per tick); the EMA is
-        #    for logging, the UI and the divergence filter.
-        instructions = self.engine.evaluate_and_route(context, p_hat=p_yes_raw)
-        
+        p_signal = last_minute_probability(self.spot_feed.ticks, active_strike, t_now,
+                                           self.market_manager.current_expiry)
+        instructions = self.engine.evaluate_and_route(context, p_hat=p_signal)
+
         # Format diagnostic decision for the dashboard
-        bid_p = self.engine.execution_router.active_bid_price
-        ask_p = self.engine.execution_router.active_ask_price
-        # Regime of this tick's instructions (A maker / B taker / C unwind / REDUCE / PANIC).
-        # Nothing to do means the router left the quotes as they were.
-        regimes = [i.regime for i in instructions if getattr(i, "regime", None)]
+        router = self.engine.execution_router
         decision = {
-            "side": "QUOTING",
-            "size": self.engine.execution_router.active_bid_qty,
-            "vwap": bid_p if bid_p > 0.0 else ask_p,
-            "reason": f"Bid: {bid_p:.2f} Ask: {ask_p:.2f}",
-            "regime": regimes[0] if regimes else None,
+            "side": instructions[0].side if instructions else "WAIT",
+            "size": instructions[0].qty if instructions else 0.0,
+            "vwap": instructions[0].price if instructions else 0.0,
+            "reason": (f"p={p_signal:.3f} needs |p - touch| > {router.edge:.2f} | "
+                       f"entries {router.entries}/{router.max_entries}") if p_signal is not None
+                      else "outside the final minute",
+            "regime": instructions[0].regime if instructions else None,
             "expected_slippage_bps": 0.0,
             "ev": 0.0
         }
@@ -872,22 +779,20 @@ class LiveOrchestrator:
                 
             res = await self.client.process_instruction(instr, context_state)
             
-            # Taker executions are returned synchronously from process_instruction
-            if instr.action == "NEW" and instr.regime in ("B", "PANIC") and res.get("success"):
+            # Every signal is logged, filled or not: the out-of-sample check needs both.
+            p_mkt_exec = self._get_market_implied_price(p_yes)
+            self.recorder.record_signal(
+                timestamp=t_now,
+                spot_price=spot,
+                strike=active_strike,
+                model_prob=p_signal,
+                implied_prob=p_mkt_exec if p_mkt_exec is not None else p_signal,
+                kelly_size=res.get("qty", instr.qty),
+                status=f"LASTMIN_{instr.side}" + ("" if res.get("success") else f"_{res.get('reason', 'FAILED')}")
+            )
+            if res.get("success"):
                 self.total_trades += 1
-                p_mkt_exec = self._get_market_implied_price(p_yes)
-                status_str = f"TAKER_{instr.side}" if instr.regime == "B" else f"PANIC_{instr.side}"
-                self.recorder.record_signal(
-                    timestamp=t_now,
-                    spot_price=spot,
-                    strike=active_strike,
-                    model_prob=p_yes,
-                    implied_prob=p_mkt_exec if p_mkt_exec is not None else p_yes,
-                    kelly_size=res["qty"],
-                    status=status_str
-                )
-                type_str = 'TAKER' if instr.regime == 'B' else 'PANIC'
-                self.log_message("info", f"[{type_str} ORDER] Executed {instr.side} | Size: {res['qty']:.2f} | Price: {res['price']:.4f}")
+                self.log_message("info", f"[LASTMIN] p={p_signal:.3f} Executed {instr.side} | Size: {res['qty']:.2f} | Price: {res['price']:.4f}")
                 
                 self.hft_metrics["total_taker_edge"] += abs(p_yes - res["price"] if p_yes is not None else 0.0)
                 self.hft_metrics["total_taker_trades"] += 1
@@ -1070,9 +975,6 @@ class LiveOrchestrator:
                     self.strategy.reset()
                     if hasattr(self.engine, "reset"):
                         self.engine.reset()
-                    self._current_active_orders = {"bid": None, "ask": None}
-                    if hasattr(self.client, "cancel_all_orders"):
-                        self.client.cancel_all_orders()
 
 
                     # 3. Restart CLOB feed to subscribe to new tokens
@@ -1126,7 +1028,19 @@ class LiveOrchestrator:
                                     "info",
                                     f"[StrikeManager] Strike = oracle TWAP of the 60s before cycle start: ${strike_price_val:,.2f}"
                                 )
-                                
+                            elif (t_now >= cycle_start_time + 2.0
+                                  and t_now - getattr(self, "_last_ptb_poll", 0.0) >= 5.0):
+                                # The oracle feed had an outage in the strike window, so the
+                                # average cannot be rebuilt: ask for the published one.
+                                self._last_ptb_poll = t_now
+                                _, ptb = await self.market_manager.fetch_resolution(self.market_manager.current_slug)
+                                if ptb and (self.strike_manager.presumed_strike or 0.0) == 0.0:
+                                    self.strike_manager.presumed_strike = float(ptb)
+                                    self.log_message(
+                                        "info",
+                                        f"[StrikeManager] Oracle outage in the strike window: using the published priceToBeat ${float(ptb):,.2f}"
+                                    )
+
                     # Updates resolved strike if t_now >= expiration_timestamp
                     resolved_strike = self.strike_manager.get_strike(t_now, spot)
                     

@@ -426,11 +426,11 @@
         <div class="kpi-val" id="kpi-pnl">—</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-lbl">Net Inventory (q / Qmax)</div>
+        <div class="kpi-lbl">Net Position (YES − NO)</div>
         <div class="kpi-val white" id="kpi-inventory">—</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-lbl">My Quotes (bid / ask)</div>
+        <div class="kpi-lbl">Signal p (final minute)</div>
         <div class="kpi-val white" id="kpi-quotes" style="font-size:16px;">—</div>
       </div>
       <div class="kpi-card">
@@ -521,32 +521,26 @@
 
         <!-- Risk, Kelly & Position Info -->
         <div class="panel">
-          <div class="panel-header">QUOTING STATE</div>
+          <div class="panel-header">LAST-MINUTE RULE</div>
           <div class="panel-body" style="padding: 6px 8px;">
             <table style="font-size:12px;">
               <tr>
-                <td class="dim">My bid:</td>
-                <td id="eng-my-bid" class="green bold">—</td>
+                <td class="dim" title="P(settlement TWAP >= strike) from the oracle; only computed inside the final minute.">Signal p:</td>
+                <td id="eng-my-bid" class="white bold">—</td>
                 <td class="dim">Position YES:</td>
                 <td id="eng-qty-yes" class="green">—</td>
               </tr>
               <tr>
-                <td class="dim">My ask:</td>
-                <td id="eng-my-ask" class="red bold">—</td>
+                <td class="dim" title="Buy YES when p exceeds the ask by this much; buy NO when p is this far under the bid.">Needs edge:</td>
+                <td id="eng-my-ask" class="white">—</td>
                 <td class="dim">Position NO:</td>
                 <td id="eng-qty-no" class="red">—</td>
               </tr>
               <tr>
-                <td class="dim" title="Midpoint of my own quotes: the inventory-skewed fair value the router is quoting around.">Reservation:</td>
+                <td class="dim" title="Distance from the signal to the touch it would trade: p - ask, or bid - p.">Gap to touch:</td>
                 <td id="eng-p-res" class="white bold">—</td>
-                <td class="dim" title="Half the distance between my quotes.">Half-spread:</td>
+                <td class="dim">Entries (cycle):</td>
                 <td id="eng-delta" class="white">—</td>
-              </tr>
-              <tr>
-                <td class="dim" title="Model probability minus market mid.">Divergence:</td>
-                <td id="eng-div" class="white">—</td>
-                <td class="dim" title="Size multiplier from the divergence velocity filter. 0 pulls all quotes.">Size scale:</td>
-                <td id="eng-div-scale" class="bold white">—</td>
               </tr>
               <tr>
                 <td class="dim">Engine:</td>
@@ -773,8 +767,6 @@
     engQtyYes: document.getElementById('eng-qty-yes'),
     engQtyNo: document.getElementById('eng-qty-no'),
     engReason: document.getElementById('eng-reason'),
-    engDivScale: document.getElementById('eng-div-scale'),
-    engDiv: document.getElementById('eng-div'),
     logsBox: document.getElementById('logs-box'),
     ftSession: document.getElementById('ft-session'),
     progressWrap: document.getElementById('bt-progress-wrap'),
@@ -853,15 +845,12 @@
     els.trades.textContent = state.total_trades ?? 0;
 
     const qNet = (state.pos_qty_yes ?? 0) - (state.pos_qty_no ?? 0);
-    const qMax = state.max_inventory || 0;
-    els.inventory.textContent = qNet.toFixed(0) + (qMax ? ' / ' + qMax.toFixed(0) : '');
-    els.inventory.title = state.exit_depth ? `cap follows the book: ${state.exit_depth.toFixed(0)} contracts resting within 3 ticks of the top` : '';
-    const qFrac = qMax ? Math.abs(qNet) / qMax : 0;
-    els.inventory.className = 'kpi-val ' + (qFrac >= 1 ? 'red' : qFrac > 0.5 ? 'amber' : qNet === 0 ? 'dim' : 'white');
+    els.inventory.textContent = qNet.toFixed(0);
+    els.inventory.className = 'kpi-val ' + (qNet === 0 ? 'dim' : 'white');
 
-    const qb = state.quote_bid, qa = state.quote_ask;
-    els.quotes.textContent = (qb || qa) ? `${qb ? qb.toFixed(2) : '--'} / ${qa ? qa.toFixed(2) : '--'}` : 'none';
-    els.quotes.className = 'kpi-val ' + ((qb || qa) ? 'white' : 'dim');
+    const pSig = state.p_signal;
+    els.quotes.textContent = pSig != null ? (pSig * 100).toFixed(1) + '%' : 'waiting';
+    els.quotes.className = 'kpi-val ' + (pSig != null ? 'white' : 'dim');
 
     // 3. Market Details Table
     els.tblTicker.textContent = state.ticker || '—';
@@ -907,27 +896,22 @@
 
     // 5. Execution stats
     const dec = state.latest_decision || {};
-    const bidQty = state.quote_bid_qty, askQty = state.quote_ask_qty;
-    els.engMyBid.textContent = qb ? `${qb.toFixed(2)} x ${(bidQty || 0).toFixed(0)}` : '—';
-    els.engMyAsk.textContent = qa ? `${qa.toFixed(2)} x ${(askQty || 0).toFixed(0)}` : '—';
-    if (qb && qa) {
-      els.engPRes.textContent = ((qb + qa) / 2).toFixed(3);
-      els.engDelta.textContent = ((qa - qb) / 2).toFixed(3);
+    const bb = (state.bids_l2 || [])[0], ba = (state.asks_l2 || [])[0];
+    els.engMyBid.textContent = pSig != null ? pSig.toFixed(3) : '—';
+    els.engMyAsk.textContent = state.signal_edge != null ? '> ' + state.signal_edge.toFixed(2) : '—';
+    if (pSig != null && bb && ba) {
+      const gap = Math.max(pSig - ba[0], bb[0] - pSig);
+      els.engPRes.textContent = (gap >= 0 ? '+' : '') + gap.toFixed(3);
+      els.engPRes.className = 'bold ' + (gap > (state.signal_edge ?? 1) ? 'green' : 'white');
     } else {
       els.engPRes.textContent = '—';
-      els.engDelta.textContent = '—';
+      els.engPRes.className = 'white bold';
     }
+    els.engDelta.textContent = state.max_entries != null ? `${state.entries} / ${state.max_entries}` : '—';
     els.engReason.textContent = dec.reason || 'NO_SIGNAL';
-    els.regime.textContent = dec.regime || (qb || qa ? 'A (maker)' : 'flat');
+    els.regime.textContent = dec.regime || (qNet !== 0 ? 'holding to expiry' : 'flat');
     els.engQtyYes.textContent = state.pos_qty_yes ? state.pos_qty_yes.toFixed(1) : '0.0';
     els.engQtyNo.textContent = state.pos_qty_no ? state.pos_qty_no.toFixed(1) : '0.0';
-
-    const divScale = state.divergence_scale !== undefined ? state.divergence_scale : 1.0;
-    els.engDivScale.textContent = (divScale * 100).toFixed(1) + '%';
-    els.engDivScale.className = 'bold ' + (divScale >= 0.9 ? 'green' : divScale > 0.0 ? 'amber' : 'red');
-
-    const divVal = state.divergence !== undefined ? state.divergence : 0.0;
-    els.engDiv.textContent = (divVal >= 0 ? '+' : '') + (divVal * 100).toFixed(2) + '%';
 
 
     // 5.5 HFT quality and toxicity metrics update

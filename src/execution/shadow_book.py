@@ -226,7 +226,7 @@ class ShadowOrderBook(IOrderBook):
     ) -> float:
         """
         WebSocket Reconciliation — processes L2 updates.
-        Supports both live incremental deltas and backtest full snapshots.
+        Snapshots replace the book, deltas update the levels they name.
         """
         if timestamp > 0.0:
             self._t_now = timestamp
@@ -241,20 +241,12 @@ class ShadowOrderBook(IOrderBook):
             self._tracker_bids.reset()
             self._tracker_asks.reset()
 
-        is_backtest = getattr(self, "is_backtest", False)
-
+        # A snapshot replaces the book (cleared above); anything else is a delta. The
+        # backtester used to treat every update as a full snapshot, which on delta
+        # recordings collapsed the book to the one or two levels each delta names.
         # ── Process Bid Updates ─────────────────────────────────────────────
         new_bids = {round(price, 6): float(qty) for price, qty in bid_updates}
         
-        # If running in backtest (which streams full snapshots) or explicit is_snapshot is True,
-        # identify and delete any levels that are missing from the update.
-        if (is_backtest or is_snapshot) and self.q_real_bids:
-            removed_bids = set(self.q_real_bids.keys()) - set(new_bids.keys())
-            for p in removed_bids:
-                v_old = self.q_real_bids[p]
-                self._tracker_bids.reconcile(p, v_old, 0.0, t)
-                self.q_real_bids.pop(p, None)
-
         for p, v_new in new_bids.items():
             v_old = self.q_real_bids.get(p, 0.0)
             if v_new == 0.0:
@@ -267,13 +259,6 @@ class ShadowOrderBook(IOrderBook):
         # ── Process Ask Updates ─────────────────────────────────────────────
         new_asks = {round(price, 6): float(qty) for price, qty in ask_updates}
         
-        if (is_backtest or is_snapshot) and self.q_real_asks:
-            removed_asks = set(self.q_real_asks.keys()) - set(new_asks.keys())
-            for p in removed_asks:
-                v_old = self.q_real_asks[p]
-                self._tracker_asks.reconcile(p, v_old, 0.0, t)
-                self.q_real_asks.pop(p, None)
-
         for p, v_new in new_asks.items():
             v_old = self.q_real_asks.get(p, 0.0)
             if v_new == 0.0:

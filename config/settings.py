@@ -79,50 +79,19 @@ class BinanceConfig:
 class ArbitrageConfig:
     """Trading and capital sizing configurations."""
     INITIAL_CAPITAL: float = field(default_factory=lambda: float(os.getenv("INITIAL_CAPITAL", "10000.0")))
-    KELLY_FRACTION: float = field(default_factory=lambda: float(os.getenv("KELLY_FRACTION", "0.05")))
     GAS_FEE_USD: float = field(default_factory=lambda: float(os.getenv("GAS_FEE_USD", "0.03")))
     TAKER_FEE_MULTIPLIER: float = field(default_factory=lambda: float(os.getenv("TAKER_FEE_MULTIPLIER", "0.072")))
     MIN_ORDER_USD: float = field(default_factory=lambda: float(os.getenv("MIN_ORDER_USD", "1.0")))
-    # Maker-only by default: on recorded data the model's information is real but not
-    # executable — a signal traded one tick after it appears loses money (see README).
-    TAKER_ENABLED: bool = field(default_factory=lambda: os.getenv("TAKER_ENABLED", "False").lower() == "true")
-    PANIC_CONCESSION: float = field(default_factory=lambda: float(os.getenv("PANIC_CONCESSION", "0.15")))
 
 @dataclass(frozen=True)
-class RiskConfig:
-    """Parameters of the divergence velocity filter (the only risk filter in the engine)."""
-    DIVERGENCE_WINDOW_SECONDS: float = field(default_factory=lambda: float(os.getenv("DIVERGENCE_WINDOW_SECONDS", "60.0")))
-    VELOCITY_LOOKBACK_SECONDS: float = field(default_factory=lambda: float(os.getenv("VELOCITY_LOOKBACK_SECONDS", "10.0")))
-    V_MAX: float = field(default_factory=lambda: float(os.getenv("V_MAX", "0.005")))
-    GAMMA: float = field(default_factory=lambda: float(os.getenv("GAMMA", "2.0")))
-
-@dataclass(frozen=True)
-class MarketMakerConfig:
-    """Statistical market making and quoting configurations."""
-    RISK_AVERSION: float = field(default_factory=lambda: float(os.getenv("MM_RISK_AVERSION", "2.5")))
-    MIN_FEE_BUFFER: float = field(default_factory=lambda: float(os.getenv("MM_MIN_FEE_BUFFER", "0.005")))
-    TOXICITY_BUFFER: float = field(default_factory=lambda: float(os.getenv("MM_TOXICITY_BUFFER", "0.005")))
-    MAKER_SIZE: float = field(default_factory=lambda: float(os.getenv("MM_MAKER_SIZE", "100.0")))
-    MAX_INVENTORY: float = field(default_factory=lambda: float(os.getenv("MM_MAX_INVENTORY", "500.0")))
-    UNWIND_THRESHOLD: float = field(default_factory=lambda: float(os.getenv("MM_UNWIND_THRESHOLD", "0.01")))
-    TAKER_EDGE_EPSILON: float = field(default_factory=lambda: float(os.getenv("MM_TAKER_EDGE_EPSILON", "0.015")))
-    FIXED_HORIZON_SEC: float = field(default_factory=lambda: float(os.getenv("MM_FIXED_HORIZON_SEC", "300.0")))
-    TICK_SIZE: float = field(default_factory=lambda: float(os.getenv("MM_TICK_SIZE", "0.01")))
-    REQUOTE_THRESHOLD: float = field(default_factory=lambda: float(os.getenv("MM_REQUOTE_THRESHOLD", "0.01")))
-    # Inventory cap follows the book: a fraction of the resting size within
-    # LIQUIDITY_DEPTH_TICKS of the top, on the side we would have to exit through.
-    # MAX_INVENTORY stays as the hard ceiling. 0 disables and keeps the fixed cap.
-    LIQUIDITY_FRACTION: float = field(default_factory=lambda: float(os.getenv("MM_LIQUIDITY_FRACTION", "0.33")))
-    LIQUIDITY_DEPTH_TICKS: int = field(default_factory=lambda: int(os.getenv("MM_LIQUIDITY_DEPTH_TICKS", "3")))
-    # Seconds of sweeping time the panic liquidation gets BEFORE the rollover preemption
-    # cuts the feed to the expiring contract. Panic therefore starts at
-    # ROLLOVER_PREEMPT_SEC + PANIC_LEAD_SEC before expiry.
-    PANIC_LEAD_SEC: float = field(default_factory=lambda: float(os.getenv("MM_PANIC_LEAD_SEC", "10.0")))
-    REDUCE_SEC: float = field(default_factory=lambda: float(os.getenv("MM_REDUCE_SEC", "45.0")))
-    # Never open a long below this price. Below ~0.10 the 0.01 tick is tens of percent of
-    # the contract's value, so the market cannot quote it finely and a fat-tailed model
-    # always sees value that is not there. 0 disables the floor.
-    MIN_QUOTE_PRICE: float = field(default_factory=lambda: float(os.getenv("MM_MIN_QUOTE_PRICE", "0.10")))
+class LastMinuteConfig:
+    """The last-minute taker (src/execution/engine.py). Values fixed from the September
+    backtest before any out-of-sample run: do not tune them on the data used to pick them."""
+    EDGE: float = field(default_factory=lambda: float(os.getenv("LASTMIN_EDGE", "0.25")))
+    TAU_MIN_SEC: float = field(default_factory=lambda: float(os.getenv("LASTMIN_TAU_MIN_SEC", "5.0")))
+    TAU_MAX_SEC: float = field(default_factory=lambda: float(os.getenv("LASTMIN_TAU_MAX_SEC", "58.0")))
+    MAX_QTY: float = field(default_factory=lambda: float(os.getenv("LASTMIN_MAX_QTY", "100.0")))
+    MAX_ENTRIES: int = field(default_factory=lambda: int(os.getenv("LASTMIN_MAX_ENTRIES", "3")))
 
 @dataclass(frozen=True)
 class WebServerConfig:
@@ -143,7 +112,6 @@ class SystemConfig:
     binance: BinanceConfig = field(default_factory=BinanceConfig)
     merton: MertonJumpDiffusionConfig = field(default_factory=MertonJumpDiffusionConfig)
     arbitrage: ArbitrageConfig = field(default_factory=ArbitrageConfig)
-    risk: RiskConfig = field(default_factory=RiskConfig)
-    maker: MarketMakerConfig = field(default_factory=MarketMakerConfig)
+    last_minute: LastMinuteConfig = field(default_factory=LastMinuteConfig)
     web_server: WebServerConfig = field(default_factory=WebServerConfig)
 

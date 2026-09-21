@@ -10,13 +10,11 @@ from config.settings import SystemConfig
 from src.core.market_context import MarketContext
 from src.core.strike_manager import StrikeManager
 from src.ingestion.market_manager import MarketManager
-from src.strategies.factory import StrategyFactory
 from src.execution.shadow_book import ShadowOrderBook
 from src.execution.clients import MockExecutionClient
 from src.execution.engine import ExecutionEngine
-from src.execution.divergence_filter import DivergenceVelocityFilter
 from src.logging.recorder import DataRecorder
-from src.core.twap import strike_price as twap_strike, settlement_price as twap_settlement, contract_terms, oracle_twap, TWAP_SINCE
+from src.core.twap import strike_price as twap_strike, settlement_price as twap_settlement, last_minute_probability, TWAP_SINCE
 
 logger = logging.getLogger("BacktestRunner")
 
@@ -85,25 +83,6 @@ class BacktestRunner:
         logger.info(f"[BacktestRunner] Successfully loaded {len(df)} historical ticks.")
         return df
 
-    def load_prints(self, file_path: str) -> Optional[pl.DataFrame]:
-        """Exchange trade prints for the same session, if recorded. Maker fills are granted
-        from these: a resting order can only be filled by volume that actually traded."""
-        if not os.path.isdir(file_path):
-            file_path = os.path.dirname(file_path)
-        import glob
-        files = sorted(glob.glob(os.path.join(file_path, "prints*.parquet")))
-        parts = []
-        for f in files:
-            try:
-                parts.append(pl.read_parquet(f).select("timestamp", "price", "size", "side"))
-            except Exception as e:
-                logger.warning(f"[BacktestRunner] Could not read {f}: {e}")
-        if not parts:
-            return None
-        out = pl.concat(parts, how="diagonal").sort("timestamp")
-        logger.info(f"[BacktestRunner] Loaded {len(out):,} trade prints for fill simulation.")
-        return out
-
     def _apply_oracle_nowcast(self, df: pl.DataFrame) -> pl.DataFrame:
         """Replace spot_price with the oracle carried forward by the external spot move
         since the oracle last printed — the same quantity the live orchestrator prices with.
@@ -162,15 +141,10 @@ class BacktestRunner:
         )
         
         shadow_book = ShadowOrderBook()
-        shadow_book.is_backtest = True
-        strategy = StrategyFactory.get_strategy(self.config.STRATEGY_NAME, self.config)
         client = MockExecutionClient(self.config, recorder, shadow_book)
         client.is_backtest = True
-        # Same unified maker/taker engine and divergence filter as the live orchestrator,
-        # so a backtest exercises exactly the code path that trades live.
-        engine = ExecutionEngine(strategy, client, self.config)
-        divergence_filter = DivergenceVelocityFilter(self.config)
-        engine.divergence_filter = divergence_filter
+        # Same router as the live orchestrator, fed the same oracle-only probability.
+        engine = ExecutionEngine(client, self.config)
 
         # Expiry tracker variables
         current_expiry: Optional[int] = None
@@ -181,11 +155,6 @@ class BacktestRunner:
         # across ticks.  Resetting to is_snapshot=True on every tick was the primary
         # cause of infinite-liquidity fills in the old backtest.
         cycle_snapshot_sent: bool = False
-
-        # Time-based EMA for p_yes — mirrors the live orchestrator but uses actual
-        # tick timestamps so the smoothing is rate-independent.
-        p_yes_ema: Optional[float] = None
-        p_yes_ema_ts: float = 0.0
 
         # Parse data column arrays for fast iteration
         timestamps = df["timestamp"].to_numpy()
@@ -225,7 +194,8 @@ class BacktestRunner:
         # column, and their first tick of a cycle is often a delta from the previous
         # market's feed rather than the new book; a raw update carrying >= 5 levels on
         # both sides is a book snapshot, price_change deltas carry a handful at most.
-        if "is_snapshot" in df.columns:
+        has_snapshot_flags = "is_snapshot" in df.columns
+        if has_snapshot_flags:
             snapshot_flags = [bool(x) for x in df["is_snapshot"].fill_null(False).to_list()]
         else:
             snapshot_flags = [len(b) >= 5 and len(a) >= 5 for b, a in zip(bids_l2_parsed, asks_l2_parsed)]
@@ -238,31 +208,10 @@ class BacktestRunner:
         oracle_times = _o["timestamp"].to_list()
         oracle_ticks = list(zip(oracle_times, _o[oracle_col].to_list()))
 
-        prints = getattr(self, "_prints", None)
-        if prints is not None and len(prints):
-            print_ts = prints["timestamp"].to_numpy()
-            print_px = prints["price"].to_numpy()
-            print_sz = prints["size"].to_numpy()
-            print_side = prints["side"].to_numpy()
-        else:
-            print_ts = print_px = print_sz = print_side = None
-            logger.warning("[BacktestRunner] No trade prints for this session: maker fills "
-                           "cannot be simulated and the replay will only show taker activity.")
-        print_i = 0
-
         total_ticks = len(df)
         capital_history = []
         trade_count = 0
         pending_orders = []
-        
-        # Caching state to avoid redundant numerical integration
-        last_eval_spot = None
-        last_eval_time = 0.0
-        last_p_yes_raw = None
-        
-        last_evaluated_p_yes = None
-        last_evaluated_best_bid = None
-        last_evaluated_best_ask = None
         
         # Simulation Loop (Chronological ticks stream)
         for i in range(total_ticks):
@@ -288,24 +237,23 @@ class BacktestRunner:
                 cycle = self.config.polymarket.CYCLE_DURATION_SEC
                 current_expiry = int(t) - (int(t) % cycle) + cycle
                 # Strike = oracle TWAP of the minute before the cycle starts (priceToBeat)
-                cycle_strike = twap_strike(oracle_ticks, current_expiry - cycle, oracle_times) or spot
+                # None when the oracle had an outage in the strike window: that cycle is not traded.
+                cycle_strike = twap_strike(oracle_ticks, current_expiry - cycle, oracle_times)
                 strike_manager = StrikeManager(presumed_strike=cycle_strike, expiration_timestamp=current_expiry)
                 strike_manager.get_strike(t, spot)
-                logger.info(f"[BacktestRunner] Rollover to cycle expiration: {current_expiry} | Strike K: ${cycle_strike:,.2f}")
+                logger.info(f"[BacktestRunner] Rollover to cycle expiration: {current_expiry} | Strike K: {cycle_strike}")
                 
-                # New cycle → force a full snapshot for the shadow book and reset EMA
+                # New cycle → force a full snapshot for the shadow book
                 cycle_snapshot_sent = False
-                p_yes_ema = None
-                p_yes_ema_ts = 0.0
-                strategy.reset()
                 engine.reset()
-                client.cancel_all_orders()
             
             # 3. Update shadow order book proxy.
-            # First tick of each cycle and every recorded/detected snapshot replace the book
-            # (clearing stale levels from the previous market); everything else is a delta,
-            # so paper_execute depletions are preserved between snapshots.
-            is_snap = (not cycle_snapshot_sent) or snapshot_flags[i]
+            # Recorded (or, in old files, detected) snapshots replace the book; everything
+            # else is a delta, so paper_execute depletions persist between snapshots.
+            # With recorded flags the new market's snapshot already arrived at subscription
+            # (ROLLOVER_PREEMPT_SEC before expiry): forcing one here would replace that book
+            # with a delta. Only files without flags need the forced reset.
+            is_snap = snapshot_flags[i] or (not has_snapshot_flags and not cycle_snapshot_sent)
             shadow_book.update_book(bids_l2, asks_l2, is_snapshot=is_snap, timestamp=t)
             cycle_snapshot_sent = True
             
@@ -320,167 +268,30 @@ class BacktestRunner:
                 if res.get("success"):
                     trade_count += 1
             
-            # 4. Construct lightweight Context (without costly book sorting)
+            # 4. Last-minute rule, priced off the oracle ticks exactly as live. Only the
+            #    TWAP contracts have a final minute to price.
             active_strike = strike_manager.get_strike(t, spot)
             tau_sec = max(0.0, current_expiry - t)
-
-            context = MarketContext(
-                timestamp=t,
-                spot_price=spot,
-                strike_price=active_strike,
-                tau_seconds=tau_sec,
-                volatility=vol,
-                ofi=ofi,
-                bids_l2=[],
-                asks_l2=[]
-            )
-
-            # Merton pricing solver (optimized to skip redundant adaptive integrations)
-            should_eval = (
-                last_p_yes_raw is None
-                or last_eval_spot is None
-                or abs(spot - last_eval_spot) > 1e-6
-                or t - last_eval_time >= 5.0
-                or is_snap
-            )
-            
-            if should_eval:
-                realized = (oracle_twap(oracle_ticks, current_expiry - 60.0, t, oracle_times)
-                            if tau_sec < 60.0 else None)
-                k_eff, tau_eff = (contract_terms(active_strike, spot, tau_sec, realized)
-                                  if current_expiry > TWAP_SINCE else (active_strike, tau_sec))
-                p_yes_raw = strategy.get_probability(MarketContext(
-                    timestamp=t, spot_price=spot, strike_price=k_eff, tau_seconds=tau_eff,
-                    volatility=vol, ofi=ofi, bids_l2=[], asks_l2=[]))
-                last_p_yes_raw = p_yes_raw
-                last_eval_spot = spot
-                last_eval_time = t
-            else:
-                p_yes_raw = last_p_yes_raw
-                # Keep the calibrator's tick buffer perfectly updated if supported
-                if hasattr(strategy, "vol_calibrator"):
-                    strategy.vol_calibrator.add_tick(spot, t)
-
-            # Time-based EMA on p_yes — same logic as the live orchestrator.
-            # Prevents raw OFI oscillations from generating a trade signal every tick.
-            if p_yes_raw is not None:
-                if p_yes_ema is None:
-                    p_yes_ema = p_yes_raw
-                    p_yes_ema_ts = t
-                else:
-                    base_halflife = self.config.merton.EMA_HALFLIFE_SEC
-                    halflife = min(base_halflife, max(0.1, context.tau_seconds / 10.0))
-                    
-                    dt_ema = t - p_yes_ema_ts
-                    alpha = 1.0 - (2.718281828 ** (-dt_ema / halflife)) if halflife > 0.0 else 1.0
-                    p_yes_ema = alpha * p_yes_raw + (1.0 - alpha) * p_yes_ema
-                    p_yes_ema_ts = t
-                p_yes = p_yes_ema
-            else:
-                p_yes = None
-
-            # 5. Record Tick update in Parquet buffer (bypassed in backtest to eliminate I/O bottleneck)
-            # recorder.record_tick(t, spot, ofi, vol, bids_l2, asks_l2)
-
-            # 6. Engine decisions & routing — mirrors LiveOrchestrator._clob_callback exactly.
-            context_state = {"timestamp": t, "strike_price": active_strike, "volatility": vol}
-
-            # A. Evaluate resting maker orders against the updated book (queue depth + fills).
-            #    This is the same fill simulator the live paper client uses.
-            fills = await client.process_market_data(
-                shadow_book.get_sorted_bids(), shadow_book.get_sorted_asks(), context_state
-            )
-
-            # Replay every print that happened since the previous tick: these, not the
-            # book touching our price, are what can fill a resting quote.
-            if print_ts is not None:
-                while print_i < len(print_ts) and print_ts[print_i] <= t:
-                    fills.extend(await client.process_print(
-                        float(print_px[print_i]), float(print_sz[print_i]),
-                        str(print_side[print_i]), context_state))
-                    print_i += 1
-            fill_occurred = False
-            for result in fills:
-                if result.get("success"):
-                    trade_count += 1
-                    fill_occurred = True
-                    recorder.record_signal(
-                        timestamp=t,
-                        spot_price=spot,
-                        strike=active_strike,
-                        model_prob=p_yes,
-                        implied_prob=result["price"],
-                        kelly_size=result["qty"],
-                        status="MAKER_FILL_BUY" if "BUY" in result["side"] else "MAKER_FILL_SELL"
-                    )
-
-            # B. Divergence velocity filter (toxic-flow guard) on every tick, as in live.
-            top_b_sh, top_a_sh = shadow_book.get_market_top_of_book()
-            cur_best_bid = top_b_sh[0] if top_b_sh else None
-            cur_best_ask = top_a_sh[0] if top_a_sh else None
-            if p_yes is not None and (cur_best_bid is not None or cur_best_ask is not None):
-                if cur_best_bid is not None and cur_best_ask is not None:
-                    p_mkt_div = 0.5 * (cur_best_bid + cur_best_ask)
-                else:
-                    p_mkt_div = cur_best_bid if cur_best_bid is not None else cur_best_ask
-                divergence_filter.get_scale(p_yes, p_mkt_div, t)
-
-            # C. Quoting evaluation bypass: skip the router when nothing it depends on changed.
-            should_eval_quote = (
-                last_evaluated_p_yes is None
-                or p_yes is None
-                or should_eval
-                or abs(p_yes - last_evaluated_p_yes) > 1e-5
-                or cur_best_bid != last_evaluated_best_bid
-                or cur_best_ask != last_evaluated_best_ask
-                or fill_occurred
-                or is_snap
-            )
-
-            if should_eval_quote and not pending_orders:
-                context = MarketContext(
-                    timestamp=t,
-                    spot_price=spot,
-                    strike_price=active_strike,
-                    tau_seconds=tau_sec,
-                    volatility=vol,
-                    ofi=ofi,
-                    bids_l2=shadow_book.get_sorted_bids(),
-                    asks_l2=shadow_book.get_sorted_asks()
-                )
-                instructions = engine.evaluate_and_route(context, p_hat=p_yes_raw)
-
-                last_evaluated_p_yes = p_yes
-                last_evaluated_best_bid = cur_best_bid
-                last_evaluated_best_ask = cur_best_ask
-
-                for instr in instructions:
-                    if instr.action == "NEW" and instr.regime in ("B", "PANIC"):
-                        # Taker / panic sweep: log the signal now, execute after simulated latency.
-                        p_mkt = 0.5 * (cur_best_bid + cur_best_ask) if (cur_best_bid is not None and cur_best_ask is not None) else p_yes
+            if active_strike is not None and tau_sec < 60.0 and current_expiry > TWAP_SINCE and not pending_orders:
+                p_signal = last_minute_probability(oracle_ticks, active_strike, t, current_expiry, oracle_times)
+                if p_signal is not None:
+                    context = MarketContext(
+                        timestamp=t, spot_price=spot, strike_price=active_strike, tau_seconds=tau_sec,
+                        volatility=vol, ofi=ofi,
+                        bids_l2=shadow_book.get_sorted_bids(), asks_l2=shadow_book.get_sorted_asks())
+                    for instr in engine.evaluate_and_route(context, p_hat=p_signal):
+                        top_b_sh, top_a_sh = shadow_book.get_market_top_of_book()
+                        p_mkt = 0.5 * (top_b_sh[0] + top_a_sh[0]) if (top_b_sh and top_a_sh) else p_signal
                         recorder.record_signal(
-                            timestamp=t,
-                            spot_price=spot,
-                            strike=active_strike,
-                            model_prob=p_yes,
-                            implied_prob=p_mkt,
-                            kelly_size=instr.qty,
-                            status=f"TAKER_{instr.side}" if instr.regime == "B" else f"PANIC_{instr.side}"
-                        )
-                        delay = np.random.uniform(0.150, 0.300)
+                            timestamp=t, spot_price=spot, strike=active_strike, model_prob=p_signal,
+                            implied_prob=p_mkt, kelly_size=instr.qty, status=f"LASTMIN_{instr.side}")
+                        # Execute after simulated network latency, in event time.
                         pending_orders.append({
-                            "exec_time": t + delay,
+                            "exec_time": t + np.random.uniform(0.150, 0.300),
                             "instruction": instr,
-                            "context_state": {
-                                "timestamp": t,
-                                "strike_price": active_strike,
-                                "volatility": vol,
-                                "limit_price": instr.price
-                            }
+                            "context_state": {"timestamp": t, "strike_price": active_strike,
+                                              "volatility": vol, "limit_price": instr.price}
                         })
-                    else:
-                        # Maker NEW/REPLACE rest in the client book; CANCEL removes them.
-                        await client.process_instruction(instr, context_state)
 
             # Track current equity using mid-price from REAL book for consistent MTM
             top_b, top_a = shadow_book.get_market_top_of_book()
