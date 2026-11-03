@@ -30,6 +30,7 @@ from src.ingestion.live_feeds import ClobOrderBookFeed
 from src.ingestion.market_manager import MarketManager
 from src.logging.recorder import DataRecorder
 from src.strategies.daily_model import DailyModel
+from src.ui.web_server import WebServer
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
                     handlers=[logging.StreamHandler(sys.stdout)])
@@ -59,6 +60,9 @@ class DailyOrchestrator:
         self._p: Optional[float] = None
         self._p_ts = 0.0
         self._tasks = []
+        self.total_trades = 0
+        self.last_decision = {"side": "WAIT", "size": 0.0, "vwap": 0.0, "reason": "starting"}
+        self.web = WebServer(config, self) if config.web_server.ENABLED else None
 
     # ── data ────────────────────────────────────────────────────────────────
     async def _get(self, session, url):
@@ -137,14 +141,19 @@ class DailyOrchestrator:
         ctx = MarketContext(timestamp=now, spot_price=spot, strike_price=ev["K"], tau_seconds=tau,
                             volatility=0.0, ofi=ofi, bids_l2=self.book.get_sorted_bids(),
                             asks_l2=self.book.get_sorted_asks())
+        self.last_decision = {"side": "WAIT", "size": 0.0, "vwap": 0.0,
+                              "reason": f"p={p:.3f} needs |p - touch| > {self.d.EDGE:.2f}" if p is not None else "waiting for model"}
         for instr in self.router.evaluate(p, ctx):
             res = await self.client.process_instruction(instr, {"timestamp": now, "strike_price": ev["K"]})
+            self.last_decision = {"side": instr.side, "size": instr.qty, "vwap": instr.price,
+                                  "reason": f"p={p:.3f}"}
             mid = 0.5 * (top_b[0] + top_a[0]) if top_b and top_a else p
             self.recorder.record_signal(
                 timestamp=now, spot_price=spot, strike=ev["K"], model_prob=p, implied_prob=mid,
                 kelly_size=res.get("qty", instr.qty),
                 status=f"DAILY_{instr.side}" + ("" if res.get("success") else f"_{res.get('reason', 'FAILED')}"))
             if res.get("success"):
+                self.total_trades += 1
                 log.info(f"[DAILY] p={p:.3f} {instr.side} {res['qty']:.1f} @ {res['price']:.4f} "
                          f"(spot {spot:,.2f} vs K {ev['K']:,.2f}, {tau/60:.1f} min left)")
 
@@ -193,10 +202,60 @@ class DailyOrchestrator:
                                                   reason=f"{ev['slug']}: booked {'UP' if up else 'DOWN'}")
                 break
 
+    # ── dashboard ───────────────────────────────────────────────────────────
+    def _push_state(self) -> None:
+        """Same payload shape main.py sends, so the existing dashboard renders it unchanged."""
+        ev, now = self.event, time.time()
+        if ev is None:
+            return
+        tau = max(0.0, ev["end"] - now)
+        spot = self.binance.price
+        if spot and tau > self.d.TAU_MAX_SEC and now - self._p_ts >= 15.0 and self.binance.is_fresh:
+            self._p, self._p_ts = self.model.p_up(spot, ev["K"], tau / 60.0 + 1.0), now   # display only
+        top_b, top_a = self.book.get_market_top_of_book()
+        p_mkt = 0.5 * (top_b[0] + top_a[0]) if top_b and top_a else None
+        qy, qn = self.client.get_position_size("YES"), self.client.get_position_size("NO")
+        pos_val = self.client.get_portfolio_value(top_b[0] if top_b else 0.5)
+        cash = self.client.cash_balance
+        zero = dict.fromkeys(("fill_rate", "avg_mtm_1s", "avg_mtm_5s", "avg_mtm_15s", "es_ratio", "pnl_mid",
+                              "pnl_liq", "pnl_divergence", "otr", "total_orders_sent", "total_orders_cancelled", "tps"), 0.0)
+        self.web.update_state({
+            "type": "portfolio_state", "ticker": self.config.TICKER, "time_left": tau,
+            "equity": cash + pos_val, "cash": cash, "pos_val": pos_val,
+            "pnl": cash + pos_val - self.config.arbitrage.INITIAL_CAPITAL, "total_trades": self.total_trades,
+            "oracle_live": self.binance.is_connected, "spot_price": spot, "oracle_price": spot,
+            "ext_price": spot, "ext_live": self.binance.is_fresh, "strike": ev["K"],
+            "p_fair": self._p, "p_market": p_mkt,
+            "edge": self._p - p_mkt if self._p is not None and p_mkt is not None else None,
+            "volatility": 0.0, "ofi": self.book.smoothed_ofi, "slug": ev["slug"], "condition_id": None,
+            "bids_l2": self.book.get_sorted_bids()[:5], "asks_l2": self.book.get_sorted_asks()[:5],
+            "latest_decision": self.last_decision, "pos_qty_yes": qy, "pos_qty_no": qn,
+            "p_signal": self.router.last_p, "signal_edge": self.router.edge,
+            "entries": self.router.entries, "max_entries": self.router.max_entries,
+            "hft_metrics": zero})
+
+    async def _web_loop(self) -> None:
+        class ToWeb(logging.Handler):
+            def emit(h, rec):
+                self.web.broadcast_message({"type": "log_message", "message": rec.getMessage(),
+                                            "log_type": "trade" if "[DAILY]" in rec.getMessage() else
+                                            "settle" if "[SETTLE]" in rec.getMessage() else "system"})
+        logging.getLogger().addHandler(ToWeb())
+        await self.web.start()
+        log.info(f"Dashboard on http://{self.config.web_server.HOST}:{self.config.web_server.PORT}")
+        while True:
+            try:
+                self._push_state()
+            except Exception as e:
+                log.error(f"dashboard push: {e}")
+            await asyncio.sleep(0.33)
+
     # ── main loop ───────────────────────────────────────────────────────────
     async def run(self) -> None:
         await self.binance.start()
         self._tasks.append(asyncio.create_task(self._kline_loop()))
+        if self.web:
+            self._tasks.append(asyncio.create_task(self._web_loop()))
         async with aiohttp.ClientSession() as session:
             while True:
                 try:
@@ -222,6 +281,8 @@ class DailyOrchestrator:
             t.cancel()
         if self.clob:
             await self.clob.stop()
+        if self.web:
+            await self.web.stop()
         await self.binance.stop()
         self.recorder.flush()
 
