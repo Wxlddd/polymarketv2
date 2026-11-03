@@ -21,6 +21,8 @@ PYTHONPATH=. uv run python tests/verify_last_minute.py      # router -> paper cl
 PYTHONPATH=. uv run python tests/verify_settlement.py       # TWAP strike/settlement + venue reconciliation
 uv run python src/core/twap.py                              # contract convention + last-minute model
 
+uv run python daily_main.py                      # paper trading on the daily Binance-resolved market
+uv run python scratch/daily_fetch.py && uv run python scratch/daily_bt.py   # daily-market model backtest
 uv run python scratch/lastmin_bt.py   # fast signal-level backtest of the rule on logs5m/ (official outcomes)
 ```
 
@@ -72,6 +74,10 @@ ClobOrderBookFeed trade prints -> DataRecorder.record_print (recorded only)
 Market making was removed on 2026-09-21. On September 5m data (all under the TWAP rules) the passive side lost ~6 c/contract to expiry in the 0.10–0.90 band, and following the aggressor lost ~2 c after fee and latency. The one thing that backtested positive is: inside the final minute (`LASTMIN_TAU_MIN_SEC` ≤ tau ≤ `LASTMIN_TAU_MAX_SEC`), when `p_signal − best_ask > LASTMIN_EDGE` buy YES at the ask, when `best_bid − p_signal > LASTMIN_EDGE` buy NO against the bid; IOC for up to `LASTMIN_MAX_QTY`, at most `LASTMIN_MAX_ENTRIES` per cycle ≥ 1 s apart, held to settlement (no unwind, no resting orders). The parameters were fixed from a 64-cycle in-sample backtest (t ≈ 2.7 on print-confirmed fills) and are being judged out of sample; do not tune them on the data they were chosen from.
 
 `p_signal` is `twap.last_minute_probability` on the raw oracle ticks — the same function `scratch/lastmin_bt.py` backtests. Do not route on the Merton probability or on the Binance nowcast without re-running that backtest: the rule's evidence is for this model only.
+
+## Daily market (`daily_main.py`)
+
+"Bitcoin Up or Down on <date>" resolves on the Binance BTCUSDT 1m close at 12:00 ET vs the previous day's, not on Chainlink, so it has its own loop (it reuses the CLOB feed, shadow book, paper client, `LastMinuteRouter` and recorder, and none of the TWAP code). Slug `bitcoin-up-or-down-on-<month>-<d>-<yyyy>`, expiry and strike (`eventMetadata.priceToBeat`) come from Gamma. Probability: `src/strategies/daily_model.py` (`fhs` = filtered historical simulation, or `brownian`), not Merton. `scratch/daily_bt.py` on 124 resolved days: fhs had the lowest Brier and ~+15c/contract at a 6c edge, but only ~30 independent entries (t ≈ 1.6–3) and market prices from `prices-history`, not a recorded book. Treat it as a lead: judge it only on data recorded by `daily_main.py` after 2026-11-03.
 
 ## Invariants — do not break
 

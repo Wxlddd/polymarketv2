@@ -94,6 +94,18 @@ class LastMinuteConfig:
     MAX_ENTRIES: int = field(default_factory=lambda: int(os.getenv("LASTMIN_MAX_ENTRIES", "3")))
 
 @dataclass(frozen=True)
+class DailyConfig:
+    """The daily 'Bitcoin Up or Down on <date>' market (daily_main.py). Binance 1m close at
+    12:00 ET decides it. Not tuned: scratch/daily_bt.py used a 6c edge before fees, and the
+    router ignores fees, so EDGE adds ~1c. Judge it only on data recorded after this change."""
+    MODEL: str = field(default_factory=lambda: os.getenv("DAILY_MODEL", "fhs"))
+    EDGE: float = field(default_factory=lambda: float(os.getenv("DAILY_EDGE", "0.07")))
+    TAU_MIN_SEC: float = field(default_factory=lambda: float(os.getenv("DAILY_TAU_MIN_SEC", "5.0")))
+    TAU_MAX_SEC: float = field(default_factory=lambda: float(os.getenv("DAILY_TAU_MAX_SEC", "3600.0")))
+    MAX_QTY: float = field(default_factory=lambda: float(os.getenv("DAILY_MAX_QTY", "100.0")))
+    MAX_ENTRIES: int = field(default_factory=lambda: int(os.getenv("DAILY_MAX_ENTRIES", "2")))
+
+@dataclass(frozen=True)
 class WebServerConfig:
     """Integrated HTTP and WebSocket server settings for Bloomberg Terminal UI."""
     ENABLED: bool = field(default_factory=lambda: os.getenv("WEB_SERVER_ENABLED", "True").lower() == "true")
@@ -113,5 +125,6 @@ class SystemConfig:
     merton: MertonJumpDiffusionConfig = field(default_factory=MertonJumpDiffusionConfig)
     arbitrage: ArbitrageConfig = field(default_factory=ArbitrageConfig)
     last_minute: LastMinuteConfig = field(default_factory=LastMinuteConfig)
+    daily: DailyConfig = field(default_factory=DailyConfig)
     web_server: WebServerConfig = field(default_factory=WebServerConfig)
 
