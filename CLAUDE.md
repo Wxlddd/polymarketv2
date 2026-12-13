@@ -21,7 +21,8 @@ uv run python src/core/twap.py                              # contract conventio
 
 uv run python daily_main.py                      # paper trading on the daily TWAP market
 uv run python scratch/daily_fetch.py && uv run python scratch/daily_bt.py   # daily-market model backtest
-uv run python scratch/lastmin_bt.py   # fast signal-level backtest of the rule on logs5m/ (official outcomes)
+uv run python scratch/lastmin_bt.py   # fast signal-level backtest of the rule on logs5m/ (official outcomes; the September
+                                      # sessions are archived on Drive, polymarketv2_archive/logs5m_2026-09: copy back first)
 uv run python tools/report.py         # the daily Telegram summary, printed (incl. c/contract per probe latency)
 ```
 
@@ -66,7 +67,7 @@ ClobOrderBookFeed trade prints -> DataRecorder.record_print (recorded only)
 | `src/execution/clients.py` | `MockExecutionClient` (IOC book walk, taker fee `rate·p(1−p)`, stochastic rejection, merge, settlement, venue reconciliation); `PaperOrderQueue` + `sample_latency` (paper latency, probes.csv) |
 | `src/backtest/runner.py` | `BacktestRunner`, writes `summary.json` |
 | `src/logging/recorder.py` | Parquet ticks + trade prints (buffered), CSV signals/trades (immediate), daily directory rollover |
-| `src/ui/web_server.py`, `dashboard.html` | Web dashboard (HTTP + WS): market, last-minute rule, bot health (`bot_health`) |
+| `src/ui/web_server.py`, `dashboard.html` | Web dashboard (HTTP + WS): market, last-minute rule, bot health (`bot_health`). Both bots serve the same page; its 5M/DAILY tabs switch the WebSocket to the other bot on the next port (8080/8081, tunnelled 18080/18081) |
 
 ## Trading rule (`LastMinuteRouter`)
 

@@ -86,7 +86,7 @@ With a fraction `w` of the final-minute average already realised at `A`, Up need
 - `sync_drive.sh` copies the logs to Google Drive nightly (rclone); `tools/report.py --send` posts a daily Telegram summary;
 - `open_ssh.sh` (Azure Cloud Shell) turns password login off, installs fail2ban and only then opens port 22.
 
-The dashboards bind to a private (Tailscale) address. `dashboard.ps1` opens them on `localhost:18080` / `18081` through
+Both bots serve the same dashboard; its **5M / DAILY** tabs switch between them (the daily one is on the next port). The dashboards bind to a private (Tailscale) address. `dashboard.ps1` opens them on `localhost:18080` / `18081` through
 an SSH tunnel defined in your own `~/.ssh/config` (host `polyvm-dash` with two `LocalForward` lines), so the server's
 address is never in the repository.
 
