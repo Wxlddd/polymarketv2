@@ -1,6 +1,6 @@
 """Data collection must not lose ticks — the whole point of a long unattended run.
 
-1. Ticks are recorded while waiting for the first cycle boundary (up to 4h with 4h cycles),
+1. Ticks are recorded while the strike is not known yet (at startup until it resolves),
    without pricing (get_probability is once-per-tick by contract).
 2. Tick parquet segments are rotated and closed, so a kill or power cut costs one segment
    instead of the whole session, and the backtester reads the segments back as one series.
@@ -52,7 +52,6 @@ def make_waiting_orchestrator(recorder):
         is_running=True,
         _tick_count_tps=0,
         strike_manager=None,
-        waiting_for_first_rollover=True,
         _last_snapshot_ts=0.0,
         spot_feed=SimpleNamespace(price=81199.98, last_updated=0.0),
         binance_feed=None,
@@ -62,7 +61,7 @@ def make_waiting_orchestrator(recorder):
         recorder=recorder,
         log_message=lambda *a, **k: None,
     )
-    # the waiting branch delegates to this real method
+    # the no-strike branch delegates to this real method
     orch._record_without_trading = lambda *a, **k: LiveOrchestrator._record_without_trading(orch, *a, **k)
     return orch, priced
 
@@ -173,7 +172,6 @@ def main():
     # left the strike unresolved for 99 minutes and every book update was discarded.
     recorder3 = CountingRecorder()
     orch3, priced3 = make_waiting_orchestrator(recorder3)
-    orch3.waiting_for_first_rollover = False
     orch3.strike_manager = None
     asyncio.run(LiveOrchestrator._clob_callback(orch3, BIDS, ASKS, True))
     assert recorder3.ticks, "book update discarded while the strike was unknown"

@@ -41,7 +41,7 @@ uv run python main.py         # 5m market, dashboard on http://localhost:8080
 uv run python daily_main.py   # daily market (DAILY_MODEL=fhs|brownian)
 ```
 
-Trading starts at the next cycle boundary. Every `.env` value has a default in `config/settings.py`.
+The bot joins the cycle in progress: its strike comes from the oracle history or, failing that, from the published priceToBeat. Every `.env` value has a default in `config/settings.py`.
 
 The Chainlink price stream is on Polymarket's PolyBolt WebSocket, which requires CLOB L2 credentials
 (`CLOB_API_KEY/SECRET/PASSPHRASE`). `tools/clob_creds.py` derives them from a wallet key kept in a local, git-ignored file.

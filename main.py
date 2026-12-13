@@ -72,7 +72,6 @@ class LiveOrchestrator:
         self.engine = ExecutionEngine(self.client, config)
         self.paper_queue = PaperOrderQueue(self.client, config)
         self.strike_manager: Optional[StrikeManager] = None
-        self.waiting_for_first_rollover = False
         self.total_trades = 0
         self._last_console_log_time = 0.0
         
@@ -149,10 +148,11 @@ class LiveOrchestrator:
         t_now = time.time()
         await self.market_manager.update_market_cycle(t_now)
         
-        # CRITICAL USER REQUIREMENT: Always wait for the next cycle when started
-        self.waiting_for_first_rollover = True
-        self.strike_manager = None
-        self.log_message("info", "[Startup] Recording; trading starts at the next cycle boundary.")
+        # Join the cycle in progress: its strike is rebuilt from the oracle if the feed's history
+        # covers the minute before the start, else taken from Gamma's priceToBeat (published a few
+        # seconds after the start) by _strike_resolution_loop. Until then the bot records only.
+        self.strike_manager = StrikeManager(presumed_strike=0.0,
+                                            expiration_timestamp=self.market_manager.current_expiry)
         
         # 3. Start CLOB Order Book WebSocket Feed
         await self._restart_clob_feed()
@@ -465,14 +465,6 @@ class LiveOrchestrator:
                 self.strategy.reset()
                 self.log_message("info", f"[Reset] New expiry cycle detected in CLOB callback: {current_expiry}. Resetting smoothed probability and strategy state.")
 
-        if self.waiting_for_first_rollover:
-            # Keep recording while waiting for the first cycle boundary: with 4h cycles
-            # that wait is up to 4 hours of book and spot data that used to be dropped.
-            # Book and vol calibrator are updated too, so trading starts warm.
-            # No pricing here — get_probability must run exactly once per tick.
-            self._record_without_trading(t_now, bids, asks, is_snapshot)
-            return
-
         # Guard: If the current time is at or past the expiration of the current cycle,
         # we have expired. Do not simulate fills, do not quote, do not execute anything.
         if self.strike_manager and t_now >= self.strike_manager.expiration_timestamp:
@@ -743,7 +735,6 @@ class LiveOrchestrator:
                 # If a rollover boundary is crossed
                 rollover = await self.market_manager.update_market_cycle(t_now)
                 if rollover:
-                    self.waiting_for_first_rollover = False
                     self.logged_60s_position = False
                     self.log_message(
                         "info",
@@ -920,10 +911,6 @@ class LiveOrchestrator:
         """Periodically checks if expiration is crossed to lock the Strike Price via spot tick."""
         while self.is_running:
             try:
-                if self.waiting_for_first_rollover:
-                    await asyncio.sleep(0.5)
-                    continue
-                    
                 if self.strike_manager and self.spot_feed.price is not None:
                     t_now = time.time()
                     spot = self.spot_feed.price
