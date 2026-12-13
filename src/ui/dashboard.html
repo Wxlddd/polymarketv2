@@ -643,7 +643,8 @@
             connect(otherHost());       // open the other bot now, so its tab has data when clicked
           }
           if (host === active) requestAnimationFrame(() => renderState(msg));
-        } else if (msg.type === 'log_message') {
+        } else if (msg.type === 'log_message' && msg.log_type !== 'system') {
+          // only trades, settlements and warnings: the bots' 'system' lines ([TICK] every 2 s, http) are noise here
           addLog(msg.log_type, msg.message, b);
         }
       } catch (e) {
