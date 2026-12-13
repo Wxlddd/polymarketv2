@@ -67,7 +67,7 @@ ClobOrderBookFeed trade prints -> DataRecorder.record_print (recorded only)
 | `src/execution/clients.py` | `MockExecutionClient` (IOC book walk, taker fee `rate·p(1−p)`, stochastic rejection, merge, settlement, venue reconciliation); `PaperOrderQueue` + `sample_latency` (paper latency, probes.csv) |
 | `src/backtest/runner.py` | `BacktestRunner`, writes `summary.json` |
 | `src/logging/recorder.py` | Parquet ticks + trade prints (buffered), CSV signals/trades (immediate), daily directory rollover |
-| `src/ui/web_server.py`, `dashboard.html` | Web dashboard (HTTP + WS): market, last-minute rule, bot health (`bot_health`). Both bots serve the same page; its 5M/DAILY tabs switch the WebSocket to the other bot on the next port (8080/8081, tunnelled 18080/18081) |
+| `src/ui/web_server.py`, `dashboard.html` | Web dashboard (HTTP + WS): market, last-minute rule, bot health (`bot_health`). Both bots serve the same page; its 5M/DAILY tabs show the other bot on the next port (8080/8081, tunnelled 18080/18081); the page keeps both WebSockets open, so switching is instant |
 
 ## Trading rule (`LastMinuteRouter`)
 

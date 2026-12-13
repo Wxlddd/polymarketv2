@@ -515,9 +515,8 @@
 <script>
   // ── STATE VARIABLES ──
   let ws = null;
-  let history = { prices: [], strikes: [], pfairs: [], pmarkets: [], times: [] };
+  let history = null;                   // the active bot's chart history (see botFor)
   const MAX_HIST = 120;
-  let currentSlug = null;
 
   // Cache target nodes for DOM efficiency (prevent querySelector lookup overhead)
   const els = {
@@ -557,53 +556,95 @@
     ftSession: document.getElementById('ft-session')
   };
 
-  // ── WEBSOCKET CONNECTION ──
+  // ── WEBSOCKET CONNECTIONS ──
   // The daily bot serves the same page on the next port (5m 8080, daily 8081; the SSH tunnel keeps
-  // the pair). A tab only changes which bot's WebSocket this page listens to.
-  let target = location.host;
-  let selfKind = null;                  // which bot served this page, from its first state
+  // the pair). Both sockets stay open, each with its own chart history and log, so a tab is instant.
   const kindOf = slug => /-1d-/.test(slug || '') ? 'daily' : '5m';
+  const bots = {};
+  let active = location.host;
+  let selfKind = null;                  // which bot served this page, from its first state
 
-  function switchBot(kind) {
-    const port = Number(location.port || 80);
-    const other = `${location.hostname}:${(selfKind || '5m') === 'daily' ? port - 1 : port + 1}`;
-    const host = kind === (selfKind || '5m') ? location.host : other;
-    if (host === target) return;
-    target = host;
-    els.logsBox.innerHTML = '';
-    if (ws) { ws.onclose = null; ws.close(); }
-    connect();
+  function botFor(host) {
+    if (!bots[host]) {
+      const logs = document.createElement('div');
+      logs.style.display = host === active ? '' : 'none';
+      els.logsBox.appendChild(logs);
+      bots[host] = { host, ws: null, slug: null, last: null, logs,
+                     history: { prices: [], strikes: [], pfairs: [], pmarkets: [], times: [] } };
+    }
+    return bots[host];
   }
 
-  function connect() {
+  function otherHost() {
+    const port = Number(location.port || 80);
+    return `${location.hostname}:${selfKind === 'daily' ? port - 1 : port + 1}`;
+  }
+
+  function showWs(b) {
+    const live = !!b.ws && b.ws.readyState === WebSocket.OPEN;
+    els.wsStatus.classList.toggle('live', live);
+    els.wsText.textContent = live ? 'LIVE' : 'OFFLINE';
+  }
+
+  function switchBot(kind) {
+    const host = kind === (selfKind || '5m') ? location.host : otherHost();
+    if (host === active) return;
+    const b = botFor(host);
+    if (!b.ws) connect(host);
+    bots[active].logs.style.display = 'none';
+    active = host;
+    b.logs.style.display = '';
+    els.logsBox.scrollTop = els.logsBox.scrollHeight;
+    history = b.history;
+    showWs(b);
+    if (b.last) { renderState(b.last); drawCharts(); }
+  }
+
+  // Chart history of every bot, active or not: reset on a new market, capped at MAX_HIST points
+  function track(b, state) {
+    const h = b.history;
+    if (state.slug && state.slug !== b.slug) {
+      b.slug = state.slug;
+      for (const k in h) h[k] = [];
+    }
+    if (!state.spot_price) return;
+    h.prices.push(state.spot_price);
+    h.strikes.push(state.strike || 0.0);
+    h.pfairs.push(state.p_fair);
+    h.pmarkets.push(state.p_market);
+    h.times.push(new Date().toLocaleTimeString('en-US', { hour12: false }));
+    if (h.prices.length > MAX_HIST) for (const k in h) h[k].shift();
+  }
+
+  function connect(host) {
+    const b = botFor(host);
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(`${protocol}//${target}/ws/dashboard`);
+    const ws = b.ws = new WebSocket(`${protocol}//${host}/ws/dashboard`);
 
     ws.onopen = () => {
-      els.wsStatus.classList.add('live');
-      els.wsText.textContent = "LIVE";
-      addLog('system', 'WebSocket connection established.');
+      if (host === active) showWs(b);
+      addLog('system', 'WebSocket connection established.', b);
     };
 
     ws.onclose = () => {
-      els.wsStatus.classList.remove('live');
-      els.wsText.textContent = "OFFLINE";
-      addLog('warning', 'WebSocket connection lost. Reconnecting in 3s...');
-      setTimeout(connect, 3000);
+      if (host === active) showWs(b);
+      addLog('warning', 'WebSocket connection lost. Reconnecting in 3s...', b);
+      setTimeout(() => connect(host), 3000);
     };
 
     ws.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data);
         if (msg.type === 'portfolio_state') {
-          // Process state update in animation frame for rendering performance
-          requestAnimationFrame(() => renderState(msg));
-        } else if (msg.type === 'trade_signal') {
-          // trade_signal is used to update stats panels only.
-        } else if (msg.type === 'settlement_update') {
-          // Handled via the rich log_message stream from orchestrator to prevent double logging
+          b.last = msg;
+          track(b, msg);
+          if (selfKind === null && host === location.host && msg.slug) {
+            selfKind = kindOf(msg.slug);
+            connect(otherHost());       // open the other bot now, so its tab has data when clicked
+          }
+          if (host === active) requestAnimationFrame(() => renderState(msg));
         } else if (msg.type === 'log_message') {
-          addLog(msg.log_type, msg.message);
+          addLog(msg.log_type, msg.message, b);
         }
       } catch (e) {
         console.error("Error processing websocket message:", e);
@@ -614,18 +655,8 @@
   // ── STATE RENDERING (DOM TextContent updates) ──
   function renderState(state) {
     const kind = kindOf(state.slug);
-    if (selfKind === null && target === location.host && state.slug) selfKind = kind;
     document.getElementById('tab-5m').classList.toggle('active', kind === '5m');
     document.getElementById('tab-daily').classList.toggle('active', kind === 'daily');
-    // Check for market cycle rollover and clear old graph paths
-    if (state.slug && state.slug !== currentSlug) {
-      currentSlug = state.slug;
-      history.prices = [];
-      history.strikes = [];
-      history.pfairs = [];
-      history.pmarkets = [];
-      history.times = [];
-    }
 
     // 1. Header
     els.ticker.textContent = state.ticker || '—';
@@ -718,25 +749,6 @@
 
     // 5.5 Bot health
     if (state.health) renderHealth(state.health);
-
-    // 6. Update chart histories
-    if (state.spot_price) {
-      const nowTime = new Date().toLocaleTimeString('en-US', { hour12: false });
-      history.prices.push(state.spot_price);
-      history.strikes.push(state.strike || 0.0);
-      
-      history.pfairs.push(pfair);
-      history.pmarkets.push(pmarket);
-      history.times.push(nowTime);
-
-      if (history.prices.length > MAX_HIST) {
-        history.prices.shift();
-        history.strikes.shift();
-        history.pfairs.shift();
-        history.pmarkets.shift();
-        history.times.shift();
-      }
-    }
   }
 
   // ── RENDER ORDERBOOK BARS (FLAT SOLID RED/GREEN BARS) ──
@@ -967,7 +979,7 @@
   }
 
   // ── CONSOLE LOG LISTENER ──
-  function addLog(type, msg) {
+  function addLog(type, msg, b = bots[active]) {
     const ts = new Date().toLocaleTimeString('en-US', { hour12: false });
     const div = document.createElement('div');
     div.className = 'log-line';
@@ -981,14 +993,14 @@
     div.innerHTML = `<span class="log-time">${ts}</span><span style="color:${color}">${escapeHtml(msg)}</span>`;
     
     const isAtBottom = els.logsBox.scrollHeight - els.logsBox.scrollTop - els.logsBox.clientHeight < 20;
-    els.logsBox.appendChild(div);
-    if (isAtBottom) {
+    b.logs.appendChild(div);
+    if (isAtBottom && b.host === active) {
       els.logsBox.scrollTop = els.logsBox.scrollHeight;
     }
 
     // Prune oldest elements
-    while (els.logsBox.childElementCount > 250) {
-      els.logsBox.removeChild(els.logsBox.firstChild);
+    while (b.logs.childElementCount > 250) {
+      b.logs.removeChild(b.logs.firstChild);
     }
   }
 
@@ -1005,8 +1017,9 @@
   // Render loop charts periodically at 1s intervals
   setInterval(drawCharts, 1000);
 
-  // Initialize Connection
-  connect();
+  // Initialize Connection (the other bot is opened once this one says which it is)
+  history = botFor(location.host).history;
+  connect(location.host);
 </script>
 </body>
 </html>
