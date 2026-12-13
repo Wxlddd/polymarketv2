@@ -152,7 +152,7 @@ class LiveOrchestrator:
         # CRITICAL USER REQUIREMENT: Always wait for the next cycle when started
         self.waiting_for_first_rollover = True
         self.strike_manager = None
-        self.log_message("info", "[Special Startup Procedure] Avvio speciale attivo: attendo che sorga il prossimo ciclo prima di procedere...")
+        self.log_message("info", "[Startup] Recording; trading starts at the next cycle boundary.")
         
         # 3. Start CLOB Order Book WebSocket Feed
         await self._restart_clob_feed()
@@ -471,9 +471,6 @@ class LiveOrchestrator:
             # Book and vol calibrator are updated too, so trading starts warm.
             # No pricing here — get_probability must run exactly once per tick.
             self._record_without_trading(t_now, bids, asks, is_snapshot)
-            if t_now - getattr(self, "_last_wait_log_time", 0.0) >= 15.0:
-                self._last_wait_log_time = t_now
-                self.log_message("info", "Ok, aspetto il prossimo ciclo...")
             return
 
         # Guard: If the current time is at or past the expiration of the current cycle,
@@ -572,9 +569,9 @@ class LiveOrchestrator:
                     
         active_strike = self.strike_manager.get_strike(t_now, spot)
         if active_strike is None or active_strike <= 0.0:
-            if t_now - getattr(self, "_last_strike_wait_log_time", 0.0) >= 10.0:
+            if t_now - getattr(self, "_last_strike_wait_log_time", 0.0) >= 60.0:
                 self._last_strike_wait_log_time = t_now
-                self.log_message("warning", "[StrikeManager] Lo strike non è ancora conosciuto. Il bot non trada, aspetta...")
+                self.log_message("warning", "[StrikeManager] Strike not known yet: not trading.")
             return
         
         # Calculate time remaining
