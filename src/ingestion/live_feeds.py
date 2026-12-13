@@ -44,6 +44,23 @@ class ChainlinkSpotFeed(ISpotFeed):
                 ]
             }
             
+        # PolyBolt (the successor of the RTDS feed) when its credentials are configured
+        pm = config.polymarket
+        # The Chainlink key is documented as required but (Dec 2026) not enforced: send it only if set.
+        self.polybolt = all((pm.CLOB_API_KEY, pm.CLOB_API_SECRET, pm.CLOB_API_PASSPHRASE))
+        if self.polybolt:
+            self.wss_url = pm.POLYBOLT_URL
+            self.frames = [
+                {"op": "auth", "rid": "a1",
+                 "auth": {"apiKey": pm.CLOB_API_KEY, "secret": pm.CLOB_API_SECRET, "passphrase": pm.CLOB_API_PASSPHRASE},
+                 **({"chainlink_api_key": pm.CHAINLINK_API_KEY} if pm.CHAINLINK_API_KEY else {})},
+                {"op": "subscribe", "rid": "s1", "subscriptions": [
+                    {"channel": "price.crypto", "filter": {"symbol": f"{self.ticker.lower()}usd", "provider": "chainlink"}}]},
+            ]
+        else:
+            self.frames = [self.subscribe_payload]
+            logger.warning(f"[{self.ticker} SpotFeed] No PolyBolt credentials (CLOB_API_KEY/SECRET/PASSPHRASE): the old RTDS URL no longer sends Chainlink prices.")
+
         self._price: Optional[float] = None
         self._last_updated: float = 0.0
         self._is_connected = False
@@ -101,9 +118,10 @@ class ChainlinkSpotFeed(ISpotFeed):
                     self._is_connected = True
                     delay = base_delay  # Reset delay on success
                     
-                    # Send subscription
-                    await ws.send(json.dumps(self.subscribe_payload))
-                    logger.info(f"[{self.ticker} SpotFeed] Subscribed with payload: {self.subscribe_payload}")
+                    # Auth (PolyBolt only) + subscription; resent on every reconnect
+                    for frame in self.frames:
+                        await ws.send(json.dumps(frame))
+                    logger.info(f"[{self.ticker} SpotFeed] Subscribed ({'PolyBolt' if self.polybolt else 'RTDS'}).")
                     
                     while self._is_running:
                         msg = await ws.recv()
@@ -119,13 +137,16 @@ class ChainlinkSpotFeed(ISpotFeed):
     async def _process_message(self, message: str) -> None:
         try:
             data = json.loads(message)
+            if data.get("op") == "error" or "statusCode" in data:
+                logger.warning(f"[{self.ticker} SpotFeed] Server: {message[:200]}")
+                return
             payload = data.get("payload", {})
             if isinstance(payload, dict):
                 # Historical tick snapshot on connection
                 if "data" in payload and isinstance(payload["data"], list):
                     async with self._lock:
                         for tick in payload["data"]:
-                            val = tick.get("value")
+                            val = tick.get("full_accuracy_value", tick.get("value"))
                             ts_ms = tick.get("timestamp")
                             if val is not None and ts_ms is not None:
                                 price = float(val)
@@ -137,10 +158,10 @@ class ChainlinkSpotFeed(ISpotFeed):
                         self._prune_ticks()
                     return
 
-                symbol = payload.get("symbol")
-                target_symbol = f"{self.ticker.lower()}/usd"
-                if symbol == target_symbol:
-                    val = payload.get("value")
+                symbol = payload.get("symbol") or ""
+                # RTDS sent "btc/usd", PolyBolt sends "btcusd"
+                if symbol.replace("/", "") == f"{self.ticker.lower()}usd":
+                    val = payload.get("full_accuracy_value", payload.get("value"))
                     ts_ms = payload.get("timestamp")
                     if val is not None and ts_ms is not None:
                         price = float(val)

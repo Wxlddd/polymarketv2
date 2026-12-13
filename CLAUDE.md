@@ -9,8 +9,6 @@ Package manager is `uv`. Python 3.13 (`.python-version`).
 ```bash
 uv sync                                          # create .venv from uv.lock
 uv run python main.py                            # live paper trading, web dashboard on :8080
-uv run python main.py --term                     # Rich terminal dashboard
-uv run python main.py --strategy merton          # skip the interactive strategy prompt
 
 uv run python run_backtest.py --file path/to/ticks.parquet
 uv run python run_backtest.py --start "2026-09-17 10:00:00" --end "2026-09-17 12:00:00"
@@ -21,12 +19,13 @@ PYTHONPATH=. uv run python tests/verify_last_minute.py      # router -> paper cl
 PYTHONPATH=. uv run python tests/verify_settlement.py       # TWAP strike/settlement + venue reconciliation
 uv run python src/core/twap.py                              # contract convention + last-minute model
 
-uv run python daily_main.py                      # paper trading on the daily Binance-resolved market
+uv run python daily_main.py                      # paper trading on the daily TWAP market
 uv run python scratch/daily_fetch.py && uv run python scratch/daily_bt.py   # daily-market model backtest
 uv run python scratch/lastmin_bt.py   # fast signal-level backtest of the rule on logs5m/ (official outcomes)
+uv run python tools/report.py         # the daily Telegram summary, printed (incl. c/contract per probe latency)
 ```
 
-`tests/verify_live_data_and_pricing.py` needs the live WebSocket feeds. `tests/verify_dashboard.py` drives the terminal UI and is not meaningful headless.
+`tests/verify_live_data_and_pricing.py` needs the live WebSocket feeds.
 
 Configuration is `.env` (template `.env.example`), loaded once into frozen dataclasses by `config/settings.py`. `main.py` mutates a few fields through `__dict__` at runtime (token IDs, strategy name) — that is the only sanctioned way to change a frozen config.
 
@@ -40,13 +39,14 @@ ChainlinkSpotFeed (WS)      ClobOrderBookFeed (WS, YES token only)
      MertonStrategy.get_probability()       -> raw p_yes (dashboard / logs only)
      time-based EMA (half-life min(EMA_HALFLIFE_SEC, tau/10))
      twap.last_minute_probability()         -> p_signal, oracle ticks only, None outside the final minute
-     ExecutionEngine.evaluate_and_route(context, p_hat=p_signal) -> 0 or 1 IOC instruction
-     MockExecutionClient.process_instruction()  (awaited per instruction)
+     PaperOrderQueue.step(now)              -> orders whose sampled latency elapsed meet THIS book (awaited)
+     ExecutionEngine.evaluate_and_route(context, p_hat=p_signal) -> 0 or 1 IOC instruction (none while one is in flight)
+     PaperOrderQueue.submit()               -> due at now + lognormal latency; probed at 0/250/1000/2000 ms
      DataRecorder.record_tick / record_signal (every signal, filled or not) / record_trade
 ClobOrderBookFeed trade prints -> DataRecorder.record_print (recorded only)
 ```
 
-`src/backtest/runner.py` runs the trading part of this pipeline over a recorded session directory (instructions delayed 150–300 ms in event time via a pending queue); it skips the Merton pricing, which no longer trades. If you change the orchestration in `main.py`, mirror it in the runner.
+`src/backtest/runner.py` runs the trading part of this pipeline over a recorded session directory (instructions delayed by the same `sample_latency` in event time via a pending queue); it skips the Merton pricing, which no longer trades. If you change the orchestration in `main.py`, mirror it in the runner.
 
 ## Module map
 
@@ -61,13 +61,12 @@ ClobOrderBookFeed trade prints -> DataRecorder.record_print (recorded only)
 | `src/ingestion/market_manager.py` | Next-expiry clock, slug `<ticker>-updown-<MARKET_SLUG_TYPE>-<expiry - CYCLE_DURATION_SEC>`, Gamma API lookup |
 | `src/ingestion/live_feeds.py` | `ChainlinkSpotFeed`, `ClobOrderBookFeed` |
 | `src/strategies/merton_strategy.py` | `HighFrequencyVolatilityCalibrator`, `MicrostructuralState` (bivariate Hawkes), `HawkesMertonPricer` (GL64 Gil-Pelaez), `MertonStrategy` |
-| `src/strategies/legacy_merton_strategy.py` | Homogeneous Poisson Merton + posterior OFI logit shift |
 | `src/execution/engine.py` | `LastMinuteRouter` (the only trading rule); `ExecutionEngine` wraps client + router |
 | `src/execution/shadow_book.py` | `ShadowOrderBook` + `ConsumptionTracker` |
-| `src/execution/clients.py` | `MockExecutionClient`: IOC book walk with fees and stochastic rejection, position merge, settlement, venue reconciliation |
+| `src/execution/clients.py` | `MockExecutionClient` (IOC book walk, taker fee `rate·p(1−p)`, stochastic rejection, merge, settlement, venue reconciliation); `PaperOrderQueue` + `sample_latency` (paper latency, probes.csv) |
 | `src/backtest/runner.py` | `BacktestRunner`, writes `summary.json` |
 | `src/logging/recorder.py` | Parquet ticks + trade prints (buffered), CSV signals/trades (immediate), daily directory rollover |
-| `src/ui/web_server.py`, `dashboard.html`, `dashboard.py` | Web dashboard (HTTP + WS) and terminal dashboard |
+| `src/ui/web_server.py`, `dashboard.html` | Web dashboard (HTTP + WS): market, last-minute rule, bot health (`bot_health`) |
 
 ## Trading rule (`LastMinuteRouter`)
 
@@ -77,18 +76,26 @@ Market making was removed on 2026-09-21. On September 5m data (all under the TWA
 
 ## Daily market (`daily_main.py`)
 
-"Bitcoin Up or Down on <date>" resolves on the Binance BTCUSDT 1m close at 12:00 ET vs the previous day's, not on Chainlink, so it has its own loop (it reuses the CLOB feed, shadow book, paper client, `LastMinuteRouter` and recorder, and none of the TWAP code). Slug `bitcoin-up-or-down-on-<month>-<d>-<yyyy>`, expiry and strike (`eventMetadata.priceToBeat`) come from Gamma. Probability: `src/strategies/daily_model.py` (`fhs` = filtered historical simulation, or `brownian`), not Merton. `scratch/daily_bt.py` on 124 resolved days: fhs had the lowest Brier and ~+15c/contract at a 6c edge, but only ~30 independent entries (t ≈ 1.6–3) and market prices from `prices-history`, not a recorded book. Treat it as a lead: judge it only on data recorded by `daily_main.py` after 2026-11-03.
+Series `btc-up-or-down-daily`. Since 2026-11-18 the event is `btc-updown-1d-<start ts>` and resolves on the Chainlink 60s TWAP at 12:00 ET (16:00/17:00 UTC with DST) vs the previous day's, priceToBeat on Gamma; before that it was `bitcoin-up-or-down-on-<month>-<d>[-<yyyy>]` on the Binance 1m close. The 12:00 ET boundary is not a multiple of the cycle on the epoch, so it has its own loop (reuses oracle/CLOB feeds, shadow book, paper client, `LastMinuteRouter`, recorder, `twap.contract_terms`). Probability: `src/strategies/daily_model.py` (`fhs` filtered historical simulation, or `brownian`) on Binance 1m vol, not Merton. Evidence: `scratch/daily_bt.py` on 124 days of the *old Binance-close* contract, ~30 independent entries, t ≈ 1.6–3, prices from `prices-history` not a book. A lead only.
+
+## Oracle feed (PolyBolt)
+
+Polymarket moved the RTDS price topics to PolyBolt (`wss://ws-live-v2.polymarket.com/ws`): every channel needs CLOB L2 credentials (`CLOB_API_KEY`, `CLOB_API_SECRET`, `CLOB_API_PASSPHRASE`, regenerate with `tools/clob_creds.py`). The docs also require a Chainlink Data Streams key for the Chainlink provider; as of 2026-12-12 it is not enforced, so `CHAINLINK_API_KEY` is sent only when set (one was requested). Measured from the VM: chainlink, pyth and binance each push 1 update/s; Chainlink arrives ~0.9 s after its own timestamp, Pyth ~0.14 s. Without credentials `main.py` cannot trade and `daily_main.py` falls back to the Binance mid and Gamma's outcome. `tests/verify_polybolt_parse.py` checks the message parsing.
+
+## Server (24/7 paper)
+
+`bash deploy/push.sh` ships HEAD (git archive) to the `polyvm` host of `~/.ssh/config` (VM public IP, SSH key only, fail2ban, NSG rule `AllowSSH-keyonly` from `deploy/open_ssh.sh`; `boston-paper-vm` over Tailscale also works but Tailscale on a PC that also runs a VPN is unreliable; `polyvm-dash` adds the dashboard forwards used by `dashboard.ps1`; key `~/.ssh/boston-paper-vm_key.pem`, 2 vCPU, 836 MB RAM, few GB free) into `~/polymarketv2`, installs the systemd units in `deploy/`, restarts them and writes the cron lines: `tools/report.py --send` at 08:00 UTC (Telegram, creds in `~/.telegram.env`) and `deploy/sync_drive.sh` at 03:00 UTC (needs an rclone remote `gdrive`). Dashboards listen on the Tailscale IP only: 5m on :8080, daily fhs :8081 (systemd drop-in `polymarket-daily@fhs.service.d/web.conf` on the VM); 1 GB swapfile; only the bots go through a commercial WireGuard VPN: they run in `polyvpn.slice`, `deploy/polyvpn_nft.sh` marks their sockets 0x5151 into `wg-quick@wgvpn` (provider keys in `/etc/wireguard/wgvpn.conf`, `FwMark = 0x5152`, `Table = off`) and drops them if the tunnel is down. The provider's own client daemon stays disabled: a full-machine VPN connection breaks Tailscale and its kill switch once locked the VM out (recovered with `az vm repair`). The VM's region is geoblocked by Polymarket: paper only, never real orders from it. Set `DAILY_MODELS` to choose the daily variants. The VM also hosts the QTE/boston paper bot (`~/boston`, `paper_watch.sh` cron): leave it alone.
 
 ## Invariants — do not break
 
 - **YES-only CLOB subscription.** NO prices are `1 − p_YES`. Subscribing to both tokens mixes NO bids into the top of book.
 - **V_hist vs V_cons.** `get_market_top_of_book()` reads the untouched feed state; `get_sorted_bids/asks()` return `V_hist − V_cons`. Paper fills go through `paper_execute()` only.
 - **Contract convention is dated.** Cycles starting at or after `twap.TWAP_SINCE` (2026-08-07 00:00 UTC) resolve on the 60 s oracle TWAP (strike = TWAP of the minute before start, settlement = TWAP of the last minute, "greater than or equal"); earlier cycles on the first oracle print at the boundary. Always go through `twap.strike_price` / `settlement_price`.
-- **Awaited execution.** `_clob_callback` awaits every `process_instruction` so fills are in V_cons before the next tick.
+- **Awaited execution, never a sleep.** `_clob_callback` awaits `PaperOrderQueue.step` so fills are in V_cons before the next tick. Never `sleep` inside the book callback: it blocks the feed reader, and the order then meets its own signal's book (the paper had zero real latency until 2026-12-13 because of this).
 - **Strike guard.** `MarketContext.strike_price is None` ⇒ strategy returns `None` and the router cancels everything (`SAFE`).
 - **`strategy.get_probability` runs exactly once per tick.** `MicrostructuralState.update_state` adds the tick's OFI shock on every call; a second call at the same timestamp (dt = 0) double-counts the Hawkes excitation.
 - **Recorded data semantics.** `ticks.parquet` columns `bids_l2`/`asks_l2` are the raw feed update (snapshot or delta, flagged by `is_snapshot`), kept so the book can be replayed; `best_*` are the reconciled top of book after applying it. Files recorded before `is_snapshot` existed have `best_*` equal to the first level of the delta (unusable as top of book) and no snapshot flag; the runner then treats any update with ≥ 5 levels on both sides as a snapshot. `prints.parquet` holds YES `last_trade_price` events (local `timestamp`, `exchange_ts`, `price`, `size`, aggressor `side`) — the only ground truth for maker fills.
-- **Cycle timing is config-driven.** Every boundary computation uses `CYCLE_DURATION_SEC` (`MarketManager.cycle_duration_sec` in `main.py`/`dashboard.py`, `config.polymarket.CYCLE_DURATION_SEC` in the runner). Never hard-code 300.
+- **Cycle timing is config-driven.** Every boundary computation uses `CYCLE_DURATION_SEC` (`MarketManager.cycle_duration_sec` in `main.py`, `config.polymarket.CYCLE_DURATION_SEC` in the runner). Never hard-code 300.
 - **Hawkes intensities are time-integrated in the CF.** `integrated_expected_intensity()` replaces `lambda * tau`; passing raw `lambda * tau` re-introduces the horizon-amplification bug.
 - **`ExecutionEngine` and `LastMinuteRouter` use `__slots__`.** Add a slot before assigning a new attribute.
 - **Settlement is reconciled with the venue.** After each settlement `_reconcile_settlement` polls Gamma and books a `SETTLE_ADJUST` row when the official outcome differs from the reconstructed one.

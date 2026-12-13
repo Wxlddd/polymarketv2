@@ -11,7 +11,7 @@ from src.core.market_context import MarketContext
 from src.core.strike_manager import StrikeManager
 from src.ingestion.market_manager import MarketManager
 from src.execution.shadow_book import ShadowOrderBook
-from src.execution.clients import MockExecutionClient
+from src.execution.clients import MockExecutionClient, sample_latency
 from src.execution.engine import ExecutionEngine
 from src.logging.recorder import DataRecorder
 from src.core.twap import strike_price as twap_strike, settlement_price as twap_settlement, last_minute_probability, TWAP_SINCE
@@ -259,7 +259,7 @@ class BacktestRunner:
             
             # 3.5 Execute queued taker orders whose simulated network latency has elapsed.
             # Taker instructions are delayed in *event time* (not wall-clock) so the
-            # replay stays instantaneous while still modelling the 150-300ms round trip.
+            # replay stays instantaneous while still modelling the round trip (sample_latency, as live).
             ready_orders = [o for o in pending_orders if o["exec_time"] <= t]
             pending_orders = [o for o in pending_orders if o["exec_time"] > t]
 
@@ -287,7 +287,7 @@ class BacktestRunner:
                             implied_prob=p_mkt, kelly_size=instr.qty, status=f"LASTMIN_{instr.side}")
                         # Execute after simulated network latency, in event time.
                         pending_orders.append({
-                            "exec_time": t + np.random.uniform(0.150, 0.300),
+                            "exec_time": t + sample_latency(self.config),
                             "instruction": instr,
                             "context_state": {"timestamp": t, "strike_price": active_strike,
                                               "volatility": vol, "limit_price": instr.price}

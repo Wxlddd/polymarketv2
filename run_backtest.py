@@ -96,7 +96,7 @@ def parse_args():
         "--strategy",
         type=str,
         default=None,
-        help="Active pricing strategy to use (e.g. 'merton', 'legacy_merton')"
+        help="Active pricing strategy to use (only 'merton')"
     )
     return parser.parse_args()
 

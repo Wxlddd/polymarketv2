@@ -1,0 +1,157 @@
+"""Daily Telegram summary of every paper strategy under LOG_DIR.
+
+PnL is read from the `capital` column of trades.csv (cash + mark-to-market after each row),
+so it includes taker fees and gas, which the per-settlement `pnl` column leaves out. Each
+process restart starts a new run at INITIAL_CAPITAL, so runs are summed, not chained.
+
+    uv run python tools/report.py            # print
+    uv run python tools/report.py --send     # also send to Telegram (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID)
+"""
+import csv
+import glob
+import math
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from collections import defaultdict
+
+LOG_DIR = os.getenv("LOG_DIR", "logs")
+CAPITAL = float(os.getenv("INITIAL_CAPITAL", "10000"))
+DAY = 86400
+
+
+def load(log_dir=LOG_DIR):
+    """{strategy: [run rows...]}, each run a list of trade dicts in time order."""
+    runs = defaultdict(list)
+    for path in glob.glob(os.path.join(log_dir, "*", "*", "*", "trades.csv")):
+        strategy = path.split(os.sep)[-3]
+        with open(path, newline="", encoding="utf-8") as f:
+            rows = [r for r in csv.DictReader(f) if r.get("capital")]
+        if rows:
+            runs[(strategy, path.split(os.sep)[-2])] += rows
+    out = defaultdict(list)
+    for (strategy, _), rows in runs.items():
+        out[strategy].append(sorted(rows, key=lambda r: float(r["timestamp"])))
+    return out
+
+
+def summarise(runs, now):
+    total = day = 0.0
+    settles = []                      # per-settlement net result, for hit rate and t
+    entries = entries_day = 0
+    for rows in runs:
+        cap0 = CAPITAL
+        before = CAPITAL
+        for r in rows:
+            ts, cap = float(r["timestamp"]), float(r["capital"])
+            if r["side"].startswith("BUY"):
+                entries += 1
+                entries_day += ts >= now - DAY
+            if r["side"].startswith("SETTLE"):
+                settles.append(cap - cap0)
+                cap0 = cap
+            if ts < now - DAY:
+                before = cap
+        last = float(rows[-1]["capital"])
+        total += last - CAPITAL
+        day += last - before
+    t = None
+    if len(settles) > 2:
+        m = sum(settles) / len(settles)
+        sd = math.sqrt(sum((x - m) ** 2 for x in settles) / (len(settles) - 1))
+        t = m / (sd / math.sqrt(len(settles))) if sd > 0 else None
+    wins = sum(x > 0 for x in settles)
+    return dict(total=total, day=day, entries=entries, entries_day=entries_day,
+                n=len(settles), wins=wins, t=t)
+
+
+def latency(log_dir=LOG_DIR):
+    """{strategy: {delay_ms: (net c/contract, signals filled, signals)}} from probes.csv: the same
+    IOC priced 0/250/1000/2000 ms after each signal, after fee, against the cycle's outcome."""
+    acc = defaultdict(lambda: defaultdict(lambda: [0.0, 0.0, 0, 0]))
+    for path in glob.glob(os.path.join(log_dir, "*", "*", "*", "probes.csv")):
+        strategy = path.split(os.sep)[-3]
+        with open(path, newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                a = acc[strategy][int(r["delay_ms"])]
+                q = float(r["fill_qty"])
+                a[0] += q * (float(r["payoff"]) - float(r["vwap"]) - float(r["fee"]))
+                a[1] += q
+                a[2] += q > 0
+                a[3] += 1
+    return {s: {d: (100 * a[0] / a[1] if a[1] else None, a[2], a[3]) for d, a in sorted(ds.items())}
+            for s, ds in acc.items()}
+
+
+def text(now=None):
+    now = now or time.time()
+    lines = [f"📊 polymarketv2 · {time.strftime('%d %b %H:%M UTC', time.gmtime(now))}"]
+    data = load()
+    lat = latency()
+    if not data:
+        return lines[0] + "\nNessun trade registrato." + health()
+    for strategy in sorted(data):
+        s = summarise(data[strategy], now)
+        hit = f"{s['wins']}/{s['n']}" if s["n"] else "—"
+        t = f"t={s['t']:.2f}" if s["t"] is not None else "t=—"
+        lines.append(f"\n<b>{strategy}</b>\n24h: {s['day']:+.2f}$ · {s['entries_day']} ingressi\n"
+                     f"totale: {s['total']:+.2f}$ · vinti {hit} · {t}")
+        if strategy in lat:
+            cells = [f"{d}ms {c:+.1f}c ({k}/{n})" if c is not None else f"{d}ms — (0/{n})"
+                     for d, (c, k, n) in lat[strategy].items()]
+            lines.append("latenza: " + " · ".join(cells))
+    return "\n".join(lines) + health()
+
+
+def health():
+    """Service states and free disk, on the server only (systemd)."""
+    if not shutil.which("systemctl"):
+        return ""
+    units = subprocess.run("systemctl list-units 'polymarket*' --all --no-legend --plain",
+                           shell=True, capture_output=True, text=True).stdout.split("\n")
+    states = [f"{'🟢' if ' active running' in u else '🔴'} {u.split()[0].replace('.service', '')}"
+              for u in units if u.strip()]
+    free = shutil.disk_usage(LOG_DIR).free / 1e9
+    return "\n\n" + "\n".join(states) + f"\ndisco libero: {free:.1f} GB"
+
+
+def send(msg):
+    tok, chat = os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"]
+    data = urllib.parse.urlencode({"chat_id": chat, "text": msg, "parse_mode": "HTML"}).encode()
+    urllib.request.urlopen(f"https://api.telegram.org/bot{tok}/sendMessage", data, timeout=20)
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        import tempfile
+        d = tempfile.mkdtemp()
+        run = os.path.join(d, "2026-12-12", "daily_fhs", "live_1")
+        os.makedirs(run)
+        now = 1_800_000_000
+        with open(os.path.join(run, "trades.csv"), "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["timestamp", "side", "capital"])
+            w.writerow([now - 2 * DAY, "BUY_YES", 9950])
+            w.writerow([now - 2 * DAY + 60, "SETTLE_YES", 10040])     # +40 two days ago
+            w.writerow([now - 3600, "BUY_NO", 10000])
+            w.writerow([now - 3000, "SETTLE_NO", 9980])               # -60 in the last day
+        s = summarise(load(d)["daily_fhs"], now)
+        assert (round(s["total"]), round(s["day"]), s["n"], s["wins"], s["entries_day"]) == (-20, -60, 2, 1, 1), s
+        with open(os.path.join(run, "probes.csv"), "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["delay_ms", "fill_qty", "vwap", "fee", "payoff"])
+            w.writerow([0, 100, 0.40, 0.01, 1.0])      # +59c
+            w.writerow([0, 100, 0.60, 0.01, 0.0])      # -61c
+            w.writerow([1000, 0, 0.0, 0.0, 1.0])       # nothing left at the limit
+        lt = latency(d)["daily_fhs"]
+        assert abs(lt[0][0] - (-1.0)) < 1e-9 and lt[0][1:] == (2, 2) and lt[1000] == (None, 0, 1), lt
+        print("report ok")
+        sys.exit(0)
+    msg = text()
+    print(msg)
+    if "--send" in sys.argv:
+        send(msg)

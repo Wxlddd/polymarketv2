@@ -1,7 +1,7 @@
 [project]
 name = "polymarketv2"
 version = "0.1.0"
-description = "Hawkes-Merton pricing and market-making engine for Polymarket crypto Up/Down markets (paper trading + backtesting)"
+description = "Paper trading of a last-minute taker rule on Polymarket BTC up/down markets (5m and daily), with recorder, backtester and web dashboard"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [

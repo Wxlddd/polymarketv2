@@ -89,41 +89,6 @@
       background-color: #00ff00;
     }
 
-    /* ── TABS BAR ── */
-    .tab-bar {
-      display: flex;
-      background-color: #0c0c0c;
-      border: 1px solid #333333;
-      border-bottom: none;
-      gap: 2px;
-      padding: 2px 2px 0 2px;
-    }
-    .tab-btn {
-      background-color: #1a1a1a;
-      border: 1px solid #333333;
-      border-bottom: none;
-      color: #bbbbbb;
-      font-family: inherit;
-      font-size: 12px;
-      font-weight: bold;
-      padding: 7px 18px;
-      cursor: pointer;
-      outline: none;
-      transition: all 0.15s ease;
-    }
-    .tab-btn:hover {
-      background-color: #2b2b2b;
-      color: #ffb000;
-    }
-    .tab-btn.active {
-      background-color: #000000;
-      color: #ffb000;
-      border-top: 2px solid #ffb000;
-      border-bottom: 1px solid #000000;
-      margin-bottom: -1px;
-      z-index: 2;
-    }
-
     .tab-content-wrapper {
       display: flex;
       flex-direction: column;
@@ -340,45 +305,6 @@
     button:active {
       background-color: #333333;
     }
-    .progress-bar-bg {
-      height: 6px;
-      background-color: #111111;
-      border: 1px solid #222222;
-      margin-top: 4px;
-    }
-    .progress-bar-fg {
-      height: 100%;
-      background-color: #00ff00;
-      width: 0%;
-    }
-
-    /* ── BACKTEST TAB GRID ── */
-    .backtest-grid {
-      display: grid;
-      grid-template-columns: 2fr 3fr;
-      gap: 8px;
-      min-height: 0;
-      flex: 1;
-    }
-    
-    .bt-left-col {
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-    }
-    
-    .bt-right-col {
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-    }
-    
-    .bt-kpi-grid {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 4px;
-    }
-
     /* Footer */
     footer {
       display: flex;
@@ -402,12 +328,6 @@
       <div class="ws-status" id="hdr-ws-status"><div class="ws-dot"></div><span id="hdr-ws-text">OFFLINE</span></div>
     </div>
   </header>
-
-  <!-- ══════════════ TAB BAR ══════════════ -->
-  <div class="tab-bar">
-    <button class="tab-btn active" id="tab-btn-live" onclick="switchTab('live')">F1 - LIVE TRADING MONITOR</button>
-    <button class="tab-btn" id="tab-btn-backtest" onclick="switchTab('backtest')">F2 - HISTORICAL BACKTESTER</button>
-  </div>
 
   <!-- ══════════════ LIVE TAB CONTENT ══════════════ -->
   <div id="tab-content-live" class="tab-content-wrapper">
@@ -547,169 +467,30 @@
                 <td id="eng-reason" class="dim" colspan="3">—</td>
               </tr>
             </table>
-            <div style="border-top:1px solid #222222; margin:6px 0 4px; padding-top:4px; font-size:11px; color:#ffb000; font-weight:bold;">EXECUTION QUALITY</div>
+            <div style="border-top:1px solid #222222; margin:6px 0 4px; padding-top:4px; font-size:11px; color:#ffb000; font-weight:bold;">BOT HEALTH</div>
             <table style="font-size:12px;">
               <tr>
-                <td class="dim" title="Ratio of executed limit volume to total sent limit volume at touched prices. Healthy > 30%, Red Flag < 20% (indicates adverse selection).">Limit Fill Rate:</td>
-                <td id="hft-fill-rate" class="bold white">—</td>
-                <td class="dim" title="Theoretical P&L (valued at Mid) vs Liquidation P&L (incorporates book walk for positional size). Large gap indicates phantom profits.">PnL Divergence:</td>
-                <td id="hft-pnl-div" class="bold white">—</td>
+                <td class="dim" title="Since this bot process started">Uptime:</td>
+                <td id="hl-uptime" class="white bold">—</td>
+                <td class="dim" title="Resident memory of the bot process (systemd cap: 320 MB 5m, 200 MB daily)">Memory:</td>
+                <td id="hl-mem" class="white">—</td>
               </tr>
               <tr>
-                <td class="dim" title="Mark-to-Market P&L in bps at 1s, 5s, 15s after execution. Systematic negative MTM at 5s/15s means sniper bots are using you as exit liquidity (toxic flow).">MTM Post-Fill (1s/5s/15s):</td>
-                <td id="hft-mtm-post" class="white" colspan="3">—</td>
+                <td class="dim" title="Seconds since the last Chainlink oracle print (PolyBolt, ~1/s)">Oracle:</td>
+                <td id="hl-oracle" class="white">—</td>
+                <td class="dim" title="Seconds since the last CLOB book update, and updates per second">Book:</td>
+                <td id="hl-book" class="white">—</td>
               </tr>
               <tr>
-                <td class="dim" title="Ratio of theoretical edge to actual execution slippage. Healthy > 2.0. Red Flag <= 1.0 (expected profit wiped out by transaction costs/latency).">Edge/Slippage Ratio:</td>
-                <td id="hft-es-ratio" class="bold white">—</td>
-                <td class="dim" title="Total number of NEW and CANCEL orders relative to Executed Trades. Healthy < 50. Red Flag > 100 (noise-chasing ping-pong, high gas/rate limits).">OTR (Order/Trade):</td>
-                <td id="hft-otr" class="bold white">—</td>
+                <td class="dim" title="Binance feed (display / fallback only)">Binance:</td>
+                <td id="hl-ext" class="white">—</td>
+                <td class="dim" title="Paper orders waiting for their simulated latency, and the last order's latency">In flight:</td>
+                <td id="hl-flight" class="white">—</td>
               </tr>
-            </table>
-            <!-- Mini Warning Banner / Alerts for Quality Checks -->
-            <div id="hft-alerts" style="margin-top: 5px; padding: 4px 6px; font-size: 9px; display: none; border: 1px solid #ff3333; background: #220000; color: #ff3333; font-family: monospace;">
-              ⚠️ <span id="hft-alert-msg"></span>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- ══════════════ BACKTEST TAB CONTENT ══════════════ -->
-  <div id="tab-content-backtest" class="tab-content-wrapper" style="display: none;">
-    <div class="backtest-grid">
-      <!-- Left Column: Setup & Performance Grid -->
-      <div class="bt-left-col">
-        <!-- Setup Panel -->
-        <div class="panel">
-          <div class="panel-header">BACKTEST CONFIGURATION SETUP</div>
-          <div class="panel-body">
-            <!-- Continuous Data Session Dropdown -->
-            <div style="margin-bottom: 8px;">
-              <div style="font-size:10px; color:#888888; margin-bottom:2px;">SELECT CONTINUOUS DATA SESSION</div>
-              <select id="bt-session-select" onchange="selectSession(this.value)" style="width:100%; font-size:12px; padding:3px; height:24px; background-color:#111111; color:#ffffff; border:1px solid #444444;">
-                <option value="">-- Custom Range / Select Session --</option>
-              </select>
-            </div>
-            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px;">
-              <div>
-                <div style="font-size:10px; color:#888888; margin-bottom:2px;">START DATE/TIME</div>
-                <input type="datetime-local" id="bt-start" style="width:100%; font-size:12px; padding:3px; height:24px;">
-              </div>
-              <div>
-                <div style="font-size:10px; color:#888888; margin-bottom:2px;">END DATE/TIME</div>
-                <input type="datetime-local" id="bt-end" style="width:100%; font-size:12px; padding:3px; height:24px;">
-              </div>
-            </div>
-            <div style="margin-bottom: 10px;">
-              <div style="font-size:10px; color:#888888; margin-bottom:2px;">ACTIVE PRICING STRATEGY</div>
-              <select id="bt-strategy" style="width:100%; font-size:12px; padding:3px; height:24px; background-color:#111111; color:#ffffff; border:1px solid #444444;">
-                <option value="merton" selected>Hawkes-Driven Merton (Stochastic Intensity)</option>
-                <option value="legacy_merton">Legacy Merton (Posterior OFI Logit-Shift)</option>
-              </select>
-            </div>
-            <div style="display: flex; gap: 8px; align-items: center; justify-content: space-between;">
-              <div style="font-size: 11px; color: #888888;">
-                Available range: <span id="bt-available-range" style="color: #ffb000; font-weight: bold;">Scanning...</span>
-              </div>
-              <button id="bt-btn-run" onclick="triggerBacktest()" style="background-color: #111111; border: 1px solid #ffb000; color: #ffb000; font-size: 11px; padding: 4px 14px; height:24px;">RUN SIMULATION</button>
-            </div>
-            <div class="progress-bar-bg" id="bt-progress-wrap" style="display:none; margin-top: 8px;">
-              <div class="progress-bar-fg" id="bt-progress-bar"></div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Metrics cards Grid -->
-        <div class="panel" style="margin-top: 8px; flex: 1;">
-          <div class="panel-header">PERFORMANCE METRICS SUMMARY</div>
-          <div class="panel-body" style="padding: 6px;">
-            <div class="bt-kpi-grid">
-              <div class="kpi-card">
-                <div class="kpi-lbl">Net Profit / Loss</div>
-                <div class="kpi-val" id="bt-val-pnl">—</div>
-              </div>
-              <div class="kpi-card">
-                <div class="kpi-lbl">Total Return Rate</div>
-                <div class="kpi-val" id="bt-val-return">—</div>
-              </div>
-              <div class="kpi-card">
-                <div class="kpi-lbl">Max Drawdown (%)</div>
-                <div class="kpi-val red" id="bt-val-mdd-pct">—</div>
-              </div>
-              <div class="kpi-card">
-                <div class="kpi-lbl">Max Drawdown (USD)</div>
-                <div class="kpi-val red" id="bt-val-mdd-usd">—</div>
-              </div>
-              <div class="kpi-card">
-                <div class="kpi-lbl">Profit Factor</div>
-                <div class="kpi-val" id="bt-val-pf">—</div>
-              </div>
-              <div class="kpi-card">
-                <div class="kpi-lbl">Win Rate</div>
-                <div class="kpi-val" id="bt-val-winrate">—</div>
-              </div>
-              <div class="kpi-card">
-                <div class="kpi-lbl">Win / Loss Ratio</div>
-                <div class="kpi-val" id="bt-val-wlratio">—</div>
-              </div>
-              <div class="kpi-card">
-                <div class="kpi-lbl">Total Exits</div>
-                <div class="kpi-val white" id="bt-val-trades">—</div>
-              </div>
-              <div class="kpi-card">
-                <div class="kpi-lbl">Wins / Losses / Flats</div>
-                <div class="kpi-val white" id="bt-val-counts" style="font-size: 12px; margin-top: 5px; font-weight: normal; color:#ddd;">—</div>
-              </div>
-              <div class="kpi-card">
-                <div class="kpi-lbl">Avg Win / Avg Loss</div>
-                <div class="kpi-val white" id="bt-val-winlossavg" style="font-size: 12px; margin-top: 5px; font-weight: normal; color:#ddd;">—</div>
-              </div>
-              <div class="kpi-card">
-                <div class="kpi-lbl">Gross Profit</div>
-                <div class="kpi-val green" id="bt-val-grossprof" style="font-size: 12px; margin-top: 5px; font-weight: normal;">—</div>
-              </div>
-              <div class="kpi-card">
-                <div class="kpi-lbl">Gross Loss</div>
-                <div class="kpi-val red" id="bt-val-grossloss" style="font-size: 12px; margin-top: 5px; font-weight: normal;">—</div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Right Column: Equity Growth Chart & Realized Trades Table -->
-      <div class="bt-right-col">
-        <!-- Equity Chart -->
-        <div class="panel" style="flex: 2;">
-          <div class="panel-header">EQUITY GROWTH &amp; MTM VALUATION CURVE</div>
-          <div class="panel-body" style="padding: 4px; overflow: hidden;">
-            <canvas id="chart-backtest-large" style="height: 100%; width: 100%;"></canvas>
-          </div>
-        </div>
-
-        <!-- Realized Trades Audit Table -->
-        <div class="panel" style="margin-top: 8px; flex: 3;">
-          <div class="panel-header">REALIZED TRANSACTIONS LEDGER (SIMULATION AUDIT LOG)</div>
-          <div class="panel-body" style="padding: 0;">
-            <table id="bt-trades-table">
-              <thead>
-                <tr>
-                  <th>Timestamp</th>
-                  <th>Side</th>
-                  <th class="num">Quantity</th>
-                  <th class="num">Entry Price</th>
-                  <th class="num">Exit Price</th>
-                  <th class="num">Realized P&amp;L</th>
-                  <th style="text-align: center;">Result</th>
-                </tr>
-              </thead>
-              <tbody id="bt-trades-tbody">
-                <tr>
-                  <td colspan="7" style="text-align: center; color: #555555; padding: 40px;">No simulation results available. Select window and click RUN SIMULATION.</td>
-                </tr>
-              </tbody>
+              <tr>
+                <td class="dim" title="Paper orders filled / not filled (book moved past the limit, rejected, expired) since start">Orders:</td>
+                <td id="hl-orders" class="white" colspan="3">—</td>
+              </tr>
             </table>
           </div>
         </div>
@@ -729,8 +510,6 @@
   let ws = null;
   let history = { prices: [], strikes: [], pfairs: [], pmarkets: [], times: [] };
   const MAX_HIST = 120;
-  let dataRange = { min_time: 0, max_time: 0 };
-  let lastBacktestHistory = [];
   let currentSlug = null;
 
   // Cache target nodes for DOM efficiency (prevent querySelector lookup overhead)
@@ -768,9 +547,7 @@
     engQtyNo: document.getElementById('eng-qty-no'),
     engReason: document.getElementById('eng-reason'),
     logsBox: document.getElementById('logs-box'),
-    ftSession: document.getElementById('ft-session'),
-    progressWrap: document.getElementById('bt-progress-wrap'),
-    progressBar: document.getElementById('bt-progress-bar')
+    ftSession: document.getElementById('ft-session')
   };
 
   // ── WEBSOCKET CONNECTION ──
@@ -782,7 +559,6 @@
       els.wsStatus.classList.add('live');
       els.wsText.textContent = "LIVE";
       addLog('system', 'WebSocket connection established.');
-      fetchDataRange();
     };
 
     ws.onclose = () => {
@@ -802,8 +578,6 @@
           // trade_signal is used to update stats panels only.
         } else if (msg.type === 'settlement_update') {
           // Handled via the rich log_message stream from orchestrator to prevent double logging
-        } else if (msg.type === 'backtest_progress') {
-          requestAnimationFrame(() => updateBacktestProgress(msg.progress));
         } else if (msg.type === 'log_message') {
           addLog(msg.log_type, msg.message);
         }
@@ -914,71 +688,8 @@
     els.engQtyNo.textContent = state.pos_qty_no ? state.pos_qty_no.toFixed(1) : '0.0';
 
 
-    // 5.5 HFT quality and toxicity metrics update
-    if (state.hft_metrics) {
-      const hft = state.hft_metrics;
-      
-      // limit fill rate
-      const fr = hft.fill_rate;
-      const frEl = document.getElementById('hft-fill-rate');
-      frEl.textContent = (fr * 100).toFixed(1) + '%';
-      frEl.className = 'bold ' + (fr >= 0.3 ? 'green' : fr >= 0.2 ? 'amber' : 'red');
-      
-      // post-fill MTM
-      const m1 = hft.avg_mtm_1s * 10000;
-      const m5 = hft.avg_mtm_5s * 10000;
-      const m15 = hft.avg_mtm_15s * 10000;
-      const mtmEl = document.getElementById('hft-mtm-post');
-      mtmEl.innerHTML = `<span class="${m1 >= 0 ? 'green' : 'red'}">${m1 >= 0 ? '+' : ''}${m1.toFixed(1)}</span> / ` +
-                        `<span class="${m5 >= 0 ? 'green' : 'red'}">${m5 >= 0 ? '+' : ''}${m5.toFixed(1)}</span> / ` +
-                        `<span class="${m15 >= 0 ? 'green' : 'red'}">${m15 >= 0 ? '+' : ''}${m15.toFixed(1)} bps</span>`;
-                        
-      // es ratio
-      const es = hft.es_ratio;
-      const esEl = document.getElementById('hft-es-ratio');
-      esEl.textContent = es === 99.9 ? '∞' : es.toFixed(2);
-      esEl.className = 'bold ' + (es > 2.0 ? 'green' : es > 1.0 ? 'amber' : 'red');
-      
-      // pnl div
-      const div = hft.pnl_divergence;
-      const divEl = document.getElementById('hft-pnl-div');
-      divEl.textContent = '$' + fmt(Math.abs(div)) + (div >= 0 ? ' (mid>liq)' : ' (liq>mid)');
-      divEl.className = 'bold ' + (Math.abs(div) < 50 ? 'green' : Math.abs(div) < 200 ? 'amber' : 'red');
-      
-      // OTR
-      const otr = hft.otr;
-      const otrEl = document.getElementById('hft-otr');
-      otrEl.textContent = otr.toFixed(1) + 'x';
-      otrEl.className = 'bold ' + (otr < 50 ? 'green' : otr < 100 ? 'amber' : 'red');
-      
-      // Alerts handling
-      const alertWrap = document.getElementById('hft-alerts');
-      const alertMsg = document.getElementById('hft-alert-msg');
-      let alerts = [];
-      
-      if (fr < 0.20 && state.total_trades > 3) {
-        alerts.push('ADVERSE SELECTION (Fill rate < 20%)');
-      }
-      if (m5 < -8.0 && state.total_trades > 3) {
-        alerts.push('TOXIC FLOW INFLOW (5s MTM < -8bps)');
-      }
-      if (es <= 1.0 && hft.total_orders_sent > 3) {
-        alerts.push('EDGE EATEN BY SLIPPAGE (E/S Ratio <= 1.0)');
-      }
-      if (Math.abs(div) > 500 && Math.abs(state.pnl) > 100) {
-        alerts.push('P&L DESYNC/PHANTOM MID PROFITS (Div > $500)');
-      }
-      if (otr > 100 && state.total_trades > 2) {
-        alerts.push('HIGH ORDER CHURN / RATE LIMIT RISK (OTR > 100)');
-      }
-      
-      if (alerts.length > 0) {
-        alertWrap.style.display = 'block';
-        alertMsg.innerHTML = 'ALERT: ' + alerts.join(' | ');
-      } else {
-        alertWrap.style.display = 'none';
-      }
-    }
+    // 5.5 Bot health
+    if (state.health) renderHealth(state.health);
 
     // 6. Update chart histories
     if (state.spot_price) {
@@ -1037,11 +748,8 @@
 
   // ── CANVAS CHARTS DRAWING (FLAT SOLID PATHS, NO SHADOWS) ──
   function drawCharts() {
-    // Only draw charts if the Live Monitor tab is currently active
-    if (document.getElementById('tab-content-live').style.display !== 'none') {
-      drawPriceChart();
-      drawProbabilityChart();
-    }
+    drawPriceChart();
+    drawProbabilityChart();
   }
 
   function drawPriceChart() {
@@ -1204,280 +912,30 @@
     ctx.fillText('Market YES', pad.left + 60, pad.top + 10);
   }
 
-  // ── TAB SWITCHING ──
-  function switchTab(tabId) {
-    const liveBtn = document.getElementById('tab-btn-live');
-    const backtestBtn = document.getElementById('tab-btn-backtest');
-    const liveContent = document.getElementById('tab-content-live');
-    const backtestContent = document.getElementById('tab-content-backtest');
-    
-    if (tabId === 'live') {
-      liveBtn.classList.add('active');
-      backtestBtn.classList.remove('active');
-      liveContent.style.display = 'flex';
-      backtestContent.style.display = 'none';
-      drawCharts();
-    } else {
-      liveBtn.classList.remove('active');
-      backtestBtn.classList.add('active');
-      liveContent.style.display = 'none';
-      backtestContent.style.display = 'grid';
-      if (lastBacktestHistory.length > 0) {
-        requestAnimationFrame(() => drawBacktestChartLarge(lastBacktestHistory));
-      }
-    }
+  // ── BOT HEALTH ──
+  function ageCell(id, age, live, extra) {
+    const el = document.getElementById(id);
+    if (age == null || !live) { el.textContent = 'DOWN'; el.className = 'red bold'; return; }
+    el.textContent = age.toFixed(1) + 's ago' + (extra || '');
+    el.className = age < 5 ? 'green' : age < 30 ? 'amber' : 'red bold';
   }
-
-  let availableSessions = [];
-
-  // ── HISTORICAL RANGE ACQUISITION FOR BACKTESTING ──
-  async function fetchDataRange() {
-    try {
-      const response = await fetch('/api/data_range');
-      const data = await response.json();
-      if (data.success) {
-        const startInput = document.getElementById('bt-start');
-        const endInput = document.getElementById('bt-end');
-        const sessionSelect = document.getElementById('bt-session-select');
-        
-        startInput.min = data.min_iso;
-        startInput.max = data.max_iso;
-        endInput.min = data.min_iso;
-        endInput.max = data.max_iso;
-        
-        startInput.value = data.min_iso;
-        endInput.value = data.max_iso;
-        
-        dataRange.min_time = data.min_time;
-        dataRange.max_time = data.max_time;
-        
-        const rangeText = `${data.min_iso.replace('T', ' ')} to ${data.max_iso.replace('T', ' ')}`;
-        document.getElementById('bt-available-range').textContent = rangeText;
-        
-        // Populate sessions dropdown
-        availableSessions = data.sessions || [];
-        sessionSelect.innerHTML = '<option value="">-- Custom Range / Select Session --</option>';
-        availableSessions.forEach((s, idx) => {
-          const opt = document.createElement('option');
-          opt.value = idx;
-          opt.textContent = s.name;
-          sessionSelect.appendChild(opt);
-        });
-        
-        // Prefill with the last (most recent) session automatically
-        if (availableSessions.length > 0) {
-          const lastIdx = availableSessions.length - 1;
-          sessionSelect.value = lastIdx;
-          selectSession(lastIdx);
-        }
-        
-        addLog('system', `Loaded ${availableSessions.length} continuous data sessions.`);
-      }
-    } catch (e) {
-      console.error("Failed to load backtest data range", e);
-    }
-  }
-
-  // ── SESSION SELECTOR PREFILL ──
-  window.selectSession = function(val) {
-    if (val === "") return;
-    const session = availableSessions[parseInt(val)];
-    if (session) {
-      document.getElementById('bt-start').value = session.min_iso;
-      document.getElementById('bt-end').value = session.max_iso;
-      addLog('system', `Selected continuous session: ${session.name}`);
-    }
-  }
-
-  // ── TRIGGER BACKTEST WINDOW ──
-  async function triggerBacktest() {
-    const startVal = document.getElementById('bt-start').value;
-    const endVal = document.getElementById('bt-end').value;
-    
-    if (!startVal || !endVal) {
-      alert("Please select both start and end timestamps.");
-      return;
-    }
-    
-    const startTs = new Date(startVal).getTime() / 1000.0;
-    const endTs = new Date(endVal).getTime() / 1000.0;
-    
-    if (startTs >= endTs) {
-      alert("Start time must be strictly before end time.");
-      return;
-    }
-    
-    // Reset UI
-    els.progressWrap.style.display = 'block';
-    els.progressBar.style.width = '0%';
-    
-    // Reset performance KPIs
-    document.getElementById('bt-val-pnl').textContent = 'Calculating...';
-    document.getElementById('bt-val-return').textContent = 'Calculating...';
-    document.getElementById('bt-val-mdd-pct').textContent = 'Calculating...';
-    
-    const strategyName = document.getElementById('bt-strategy').value;
-    addLog('system', `Submitting backtest window with ${strategyName} strategy: ${startVal.replace('T', ' ')} to ${endVal.replace('T', ' ')}...`);
-
-    try {
-      const response = await fetch('/api/backtest', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ start_time: startTs, end_time: endTs, strategy_name: strategyName })
-      });
-      const data = await response.json();
-      
-      if (data.success) {
-        els.progressBar.style.width = '100%';
-        const stats = data.results;
-        
-        // 1. Populate performance KPIs
-        const pnl = stats.net_pnl;
-        const btValPnl = document.getElementById('bt-val-pnl');
-        btValPnl.textContent = (pnl >= 0 ? '+$' : '-$') + fmt(Math.abs(pnl));
-        btValPnl.className = 'kpi-val ' + (pnl >= 0 ? 'green' : 'red');
-        
-        const ret = stats.total_return_pct;
-        const btValReturn = document.getElementById('bt-val-return');
-        btValReturn.textContent = (ret >= 0 ? '+' : '') + ret.toFixed(2) + '%';
-        btValReturn.className = 'kpi-val ' + (ret >= 0 ? 'green' : 'red');
-        
-        document.getElementById('bt-val-mdd-pct').textContent = '-' + stats.max_drawdown_pct.toFixed(2) + '%';
-        document.getElementById('bt-val-mdd-usd').textContent = '-$' + fmt(stats.max_drawdown_usd);
-        
-        const pf = stats.profit_factor;
-        const btValPf = document.getElementById('bt-val-pf');
-        btValPf.textContent = typeof pf === 'number' ? pf.toFixed(2) : pf;
-        btValPf.className = 'kpi-val ' + (pf >= 1.5 || pf === '∞' ? 'green' : pf < 1.0 ? 'red' : 'white');
-        
-        document.getElementById('bt-val-winrate').textContent = stats.win_rate_pct.toFixed(2) + '%';
-        
-        const wl = stats.win_loss_ratio;
-        document.getElementById('bt-val-wlratio').textContent = typeof wl === 'number' ? wl.toFixed(2) : wl;
-        
-        document.getElementById('bt-val-trades').textContent = stats.total_trades;
-        document.getElementById('bt-val-counts').textContent = `${stats.winning_trades} W / ${stats.losing_trades} L / ${stats.flat_trades} F`;
-        document.getElementById('bt-val-winlossavg').textContent = `$${fmt(stats.avg_win)} / $${fmt(stats.avg_loss)}`;
-        document.getElementById('bt-val-grossprof').textContent = '+$' + fmt(stats.gross_profit);
-        document.getElementById('bt-val-grossloss').textContent = '-$' + fmt(stats.gross_loss);
-        
-        addLog('system', `Backtest complete. Return: ${stats.total_return_pct.toFixed(2)}% | Exits: ${stats.total_trades} | Profit Factor: ${stats.profit_factor}`);
-        
-        // 2. Draw large equity chart
-        if (stats.capital_history && stats.capital_history.length > 0) {
-          lastBacktestHistory = stats.capital_history;
-          requestAnimationFrame(() => drawBacktestChartLarge(stats.capital_history));
-        }
-        
-        // 3. Populate Realized Trades Ledger Table
-        const tbody = document.getElementById('bt-trades-tbody');
-        tbody.innerHTML = '';
-        
-        const realized = stats.realized_trades || [];
-        if (realized.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="7" style="text-align: center; color: #555555; padding: 40px;">No trades were executed in this time window.</td></tr>';
-        } else {
-          realized.forEach(t => {
-            const tr = document.createElement('tr');
-            const dateStr = new Date(t.timestamp * 1000).toLocaleString('en-US', { hour12: false });
-            
-            let pnlStyle = 'white';
-            let pnlStr = '$0.00';
-            if (t.pnl > 0) {
-              pnlStyle = 'green';
-              pnlStr = '+$' + fmt(t.pnl);
-            } else if (t.pnl < 0) {
-              pnlStyle = 'red';
-              pnlStr = '-$' + fmt(Math.abs(t.pnl));
-            }
-            
-            const sideClass = t.side.startsWith('BUY_') || t.side.includes('YES') ? 'green' : 'red';
-            const outcomeText = t.won ? '<span class="green">WON</span>' : (t.pnl < 0 ? '<span class="red">LOST</span>' : '<span class="dim">FLAT</span>');
-            
-            tr.innerHTML = `
-              <td>${dateStr}</td>
-              <td class="bold ${sideClass}">${t.side}</td>
-              <td class="num">${t.qty.toFixed(1)}</td>
-              <td class="num">$${t.entry_price.toFixed(3)}</td>
-              <td class="num">$${t.exit_price.toFixed(3)}</td>
-              <td class="num bold ${pnlStyle}">${pnlStr}</td>
-              <td style="text-align: center; font-weight: bold;">${outcomeText}</td>
-            `;
-            tbody.appendChild(tr);
-          });
-        }
-      } else {
-        alert("Backtest failed: " + data.error);
-        els.progressWrap.style.display = 'none';
-      }
-    } catch (e) {
-      console.error(e);
-      alert("Error executing backtest API call.");
-      els.progressWrap.style.display = 'none';
-    }
-  }
-
-  function updateBacktestProgress(pct) {
-    els.progressBar.style.width = pct + '%';
-  }
-
-  function drawBacktestChartLarge(capHistory) {
-    const canvas = document.getElementById('chart-backtest-large');
-    const ctx = canvas.getContext('2d');
-    const dpr = window.devicePixelRatio || 1;
-    
-    const W = canvas.clientWidth;
-    const H = 150;
-    canvas.width = W * dpr;
-    canvas.height = H * dpr;
-    ctx.scale(dpr, dpr);
-    
-    ctx.fillStyle = '#020202';
-    ctx.fillRect(0, 0, W, H);
-    
-    if (capHistory.length < 2) return;
-    
-    const pad = { top: 12, right: 12, bottom: 16, left: 60 };
-    const cw = W - pad.left - pad.right;
-    const ch = H - pad.top - pad.bottom;
-    
-    const minV = Math.min(...capHistory);
-    const maxV = Math.max(...capHistory);
-    const range = (maxV - minV) || 1.0;
-    
-    const xOf = (i) => pad.left + (i / (capHistory.length - 1)) * cw;
-    const yOf = (v) => pad.top + (1 - (v - minV) / range) * ch;
-    
-    // Grid (min, max, and 3 mid levels)
-    ctx.strokeStyle = '#1b1b1b';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    
-    const levels = 5;
-    for (let i = 0; i < levels; i++) {
-      const v = minV + (i / (levels - 1)) * range;
-      const y = yOf(v);
-      ctx.moveTo(pad.left, y);
-      ctx.lineTo(W - pad.right, y);
-      
-      ctx.fillStyle = '#555555';
-      ctx.font = '9px monospace';
-      ctx.textAlign = 'right';
-      ctx.fillText('$' + Math.round(v).toLocaleString(), pad.left - 6, y + 3);
-    }
-    ctx.stroke();
-    
-    // Draw Equity Line (Solid green)
-    ctx.strokeStyle = '#00ff00';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    for (let i = 0; i < capHistory.length; i++) {
-      const x = xOf(i);
-      const y = yOf(capHistory[i]);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
+  function renderHealth(h) {
+    const u = Math.floor(h.uptime_s), d = Math.floor(u / 86400);
+    document.getElementById('hl-uptime').textContent =
+      (d ? d + 'd ' : '') + String(Math.floor(u % 86400 / 3600)).padStart(2, '0') + 'h ' +
+      String(Math.floor(u % 3600 / 60)).padStart(2, '0') + 'm';
+    const mem = document.getElementById('hl-mem');
+    mem.textContent = h.rss_mb != null ? h.rss_mb.toFixed(0) + ' MB' : '—';
+    mem.className = h.rss_mb == null || h.rss_mb < 200 ? 'white' : h.rss_mb < 260 ? 'amber' : 'red bold';
+    ageCell('hl-oracle', h.oracle_age_s, h.oracle_live);
+    ageCell('hl-book', h.book_age_s, true, ` · ${(h.book_rate || 0).toFixed(1)}/s`);
+    const ext = document.getElementById('hl-ext');
+    ext.textContent = h.ext_live ? 'live' : 'stale';
+    ext.className = h.ext_live ? 'green' : 'amber';
+    document.getElementById('hl-flight').textContent = h.in_flight +
+      (h.last_latency_ms != null ? ` · last ${h.last_latency_ms.toFixed(0)} ms` : '');
+    document.getElementById('hl-orders').innerHTML =
+      `<span class="green">${h.fills} filled</span> · <span class="${h.unfilled ? 'amber' : 'dim'}">${h.unfilled} unfilled</span>`;
   }
 
   // ── CONSOLE LOG LISTENER ──

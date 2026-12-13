@@ -19,3 +19,9 @@ scratch/sweep_results.csv
 # ad-hoc backtest output written by scratch runs
 scratch/maker_check/
 .env.*
+*.env
+
+# local research data (raw Raven archive is on Drive)
+scratch/raven_bt/
+scratch/daily/
+logs5m/

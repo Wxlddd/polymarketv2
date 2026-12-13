@@ -14,11 +14,8 @@ class StrategyFactory:
         if name_lower == "merton":
             from src.strategies.merton_strategy import MertonStrategy
             return MertonStrategy(config)
-        elif name_lower == "legacy_merton":
-            from src.strategies.legacy_merton_strategy import MertonStrategy as LegacyMertonStrategy
-            return LegacyMertonStrategy(config)
         else:
             raise ValueError(
                 f"Unknown strategy name: '{name}'. "
-                f"Available strategies: ['merton', 'legacy_merton']"
+                f"Available strategies: ['merton']"
             )

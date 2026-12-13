@@ -1,4 +1,8 @@
+import csv
 import logging
+import math
+import os
+import random
 import time
 from typing import Dict, Any, Optional, List, Tuple
 from src.core.interfaces import IExecutionClient, IDataRecorder, OrderInstruction
@@ -68,20 +72,11 @@ class MockExecutionClient(IExecutionClient):
     ) -> Dict[str, Any]:
         """
         Simulates HFT execution, performs bookkeeping, deducts shadow liquidity,
-        and logs outcomes immediately: L2 walking, IOC behavior, stochastic rejection and
-        simulated network latency.
+        and logs outcomes immediately: L2 walking, IOC behavior and stochastic rejection.
+        Latency is not simulated here: callers delay the instruction (PaperOrderQueue live,
+        the runner's pending queue in event time). Sleeping here blocked the CLOB reader, so
+        the order always met the book of its own signal.
         """
-        import random
-        import math
-        import asyncio
-
-        # Simulate network round-trip time and exchange processing latency (150ms - 300ms)
-        # This is critical for the queue logic in main.py to correctly block
-        # new signals from being evaluated while an order is in flight.
-        if not getattr(self, "is_backtest", False):
-            latency = random.uniform(0.150, 0.300)
-            await asyncio.sleep(latency)
-
         gas = self.config.arbitrage.GAS_FEE_USD
         top_bid, top_ask = self.shadow_book.get_top_of_book()
         
@@ -522,3 +517,102 @@ class MockExecutionClient(IExecutionClient):
         return await self._execute_trade_internal(
             side=instruction.side, qty=instruction.qty, price=instruction.price, ev=0.0,
             expected_slippage_bps=0.0, context_state=context_state)
+
+
+def sample_latency(config: SystemConfig) -> float:
+    """Signal-to-match delay in seconds: lognormal around the median, capped."""
+    a = config.arbitrage
+    ms = a.PAPER_LATENCY_MEDIAN_MS * math.exp(a.PAPER_LATENCY_SIGMA * random.gauss(0.0, 1.0))
+    return min(ms, a.PAPER_LATENCY_MAX_MS) / 1000.0
+
+
+def probe_fill(book: ShadowOrderBook, side: str, qty: float, limit: float, fee_rate: float):
+    """What an IOC BUY would fill now, consuming nothing: (qty, contract vwap, fee per contract).
+    `limit` is in YES terms, as in OrderInstruction (BUY_NO takes YES bids >= limit)."""
+    buy_yes = side == "BUY_YES"
+    filled = cost = fee = 0.0
+    for p, q in (book.get_sorted_asks() if buy_yes else book.get_sorted_bids()):
+        if (p > limit if buy_yes else p < limit) or filled >= qty - 1e-9:
+            break
+        f = min(qty - filled, q)
+        filled += f
+        cost += f * (p if buy_yes else 1.0 - p)
+        fee += f * fee_rate * p * (1.0 - p)
+    return filled, (cost / filled if filled else 0.0), (fee / filled if filled else 0.0)
+
+
+PROBE_DELAYS = (0.0, 0.25, 1.0, 2.0)
+
+
+class PaperOrderQueue:
+    """Paper orders meet the book a sampled latency after their signal, as it is then.
+
+    `step(now)` runs on every book update, after the book is applied and before new signals:
+    due orders execute (awaited, so fills are in V_cons before the next tick) and each signal
+    is also probed at PROBE_DELAYS — the same IOC priced at those latencies, nothing consumed.
+    Probes are written to probes.csv with the outcome once the cycle settles, so one day of
+    paper says how much edge is left at each latency.
+    """
+
+    def __init__(self, client: MockExecutionClient, config: SystemConfig):
+        self.client, self.config = client, config
+        self.orders: List[tuple] = []       # (due, instr, ctx, expiry, on_done, latency)
+        self.probes: List[tuple] = []       # (due, signal_ts, delay, instr, expiry)
+        self.done: Dict[float, list] = {}   # expiry -> probe result rows
+        self.last_latency: Optional[float] = None
+        self.fills = self.unfilled = 0      # dashboard health counters
+
+    @property
+    def busy(self) -> bool:
+        return bool(self.orders)
+
+    def submit(self, instr: OrderInstruction, ctx: Dict[str, Any], now: float, expiry: float, on_done) -> None:
+        lat = sample_latency(self.config)
+        self.orders.append((now + lat, instr, ctx, expiry, on_done, lat))
+        self.probes += [(now + d, now, d, instr, expiry) for d in PROBE_DELAYS]
+        self._run_probes(now)               # the 0 ms probe sees the signal's own book
+
+    def _run_probes(self, now: float) -> None:
+        due = [p for p in self.probes if p[0] <= now]
+        self.probes = [p for p in self.probes if p[0] > now]
+        rate = self.config.arbitrage.TAKER_FEE_MULTIPLIER
+        for _, sig_ts, d, instr, expiry in due:
+            q, vwap, fee = (0.0, 0.0, 0.0) if now >= expiry else \
+                probe_fill(self.client.shadow_book, instr.side, instr.qty, instr.price, rate)
+            self.done.setdefault(expiry, []).append(
+                [sig_ts, expiry, instr.side, instr.price, instr.qty, int(d * 1000), round(now - sig_ts, 3), q, vwap, fee])
+
+    async def step(self, now: float) -> None:
+        self._run_probes(now)
+        due = sorted((o for o in self.orders if o[0] <= now), key=lambda o: o[0])
+        self.orders = [o for o in self.orders if o[0] > now]
+        for _, instr, ctx, expiry, on_done, lat in due:
+            res = ({"success": False, "reason": "EXPIRED"} if now >= expiry
+                   else await self.client.process_instruction(instr, dict(ctx, timestamp=now)))
+            self.last_latency = lat
+            if res.get("success"):
+                self.fills += 1
+            else:
+                self.unfilled += 1
+            on_done(instr, res, lat)
+
+    def drop(self, on_done_reason: str = "ROLLOVER") -> None:
+        """New market: the old book is gone, so pending orders cannot fill."""
+        for _, instr, _, _, on_done, lat in self.orders:
+            on_done(instr, {"success": False, "reason": on_done_reason}, lat)
+        self.orders, self.probes = [], []
+
+    def settle(self, expiry: float, up: bool, log_dir: str) -> None:
+        """Write the cycle's probes with their payoff (1 if the side bought won, else 0)."""
+        rows = self.done.pop(expiry, [])
+        if not rows:
+            return
+        path = os.path.join(log_dir, "probes.csv")
+        new = not os.path.exists(path)
+        with open(path, "a", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(["signal_ts", "expiry", "side", "limit", "qty", "delay_ms", "probe_lag",
+                            "fill_qty", "vwap", "fee", "payoff"])
+            for r in rows:
+                w.writerow(r + [1.0 if (r[2] == "BUY_YES") == up else 0.0])

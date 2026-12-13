@@ -1,0 +1,20 @@
+[Unit]
+Description=polymarketv2 paper: daily TWAP market, model %i
+After=network-online.target wg-quick@wgvpn.service
+Wants=network-online.target wg-quick@wgvpn.service
+
+[Service]
+User=azureuser
+Slice=polyvpn.slice
+ExecStartPre=+/bin/sh /home/azureuser/polymarketv2/deploy/polyvpn_nft.sh
+WorkingDirectory=/home/azureuser/polymarketv2
+Environment=WEB_SERVER_ENABLED=False
+Environment=DAILY_MODEL=%i TAKER_FEE_MULTIPLIER=0.01
+ExecStart=/home/azureuser/polymarketv2/.venv/bin/python -u daily_main.py
+Restart=always
+RestartSec=10
+MemoryHigh=160M
+MemoryMax=200M
+
+[Install]
+WantedBy=multi-user.target

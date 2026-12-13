@@ -13,13 +13,12 @@ from src.core.strike_manager import StrikeManager
 from src.core.market_context import MarketContext
 from src.strategies.factory import StrategyFactory
 from src.execution.shadow_book import ShadowOrderBook
-from src.execution.clients import MockExecutionClient
+from src.execution.clients import MockExecutionClient, PaperOrderQueue
 from src.execution.engine import ExecutionEngine
 from src.core.keep_awake import keep_awake
 from src.core.twap import strike_price as twap_strike, settlement_price as twap_settlement, contract_terms, oracle_twap, last_minute_probability
 from src.logging.recorder import DataRecorder
-from src.ui.dashboard import run_terminal_dashboard
-from src.ui.web_server import WebServer
+from src.ui.web_server import WebServer, bot_health
 
 # Configure core console logging.
 # The run log goes under LOG_DIR and rotates: an unrotated handler in the repo root
@@ -34,12 +33,8 @@ handlers = [
         encoding="utf-8",
     )
 ]
-if "--term" in sys.argv:
-    log_level = logging.WARNING
-else:
-    # Print clean info logs to console by default (Web UI is primary)
-    handlers.append(logging.StreamHandler(sys.stdout))
-    log_level = logging.INFO
+handlers.append(logging.StreamHandler(sys.stdout))
+log_level = logging.INFO
 
 logging.basicConfig(
     level=log_level,
@@ -75,6 +70,7 @@ class LiveOrchestrator:
         self.strategy = StrategyFactory.get_strategy(config.STRATEGY_NAME, config)
         self.client = MockExecutionClient(config, self.recorder, self.shadow_book)
         self.engine = ExecutionEngine(self.client, config)
+        self.paper_queue = PaperOrderQueue(self.client, config)
         self.strike_manager: Optional[StrikeManager] = None
         self.waiting_for_first_rollover = False
         self.total_trades = 0
@@ -171,25 +167,6 @@ class LiveOrchestrator:
             await self.web_server.start()
             # Send initial state update
             self._update_web_state()
-        
-        # 5. Start CLI Terminal UI Task
-        if "--term" in sys.argv:
-            self._tasks.append(asyncio.create_task(
-                run_terminal_dashboard(
-                    config=self.config,
-                    market_manager=self.market_manager,
-                    spot_feed=self.spot_feed,
-                    shadow_book=self.shadow_book,
-                    strategy=self.strategy,
-                    client=self.client,
-                    engine=self.engine,
-                    latest_decision_ref=self.latest_decision_ref,
-                    stop_event=self._stop_event,
-                    orchestrator=self
-                )
-            ))
-        else:
-            self.log_message("warning", "Terminal Dashboard disabled by default (Web UI active). Run with --term to enable.")
         
         self.log_message("info", "Live Orchestrator initialized successfully.")
 
@@ -387,81 +364,8 @@ class LiveOrchestrator:
         if decision is None:
             decision = self.latest_decision_ref[0]
             
-        # Update / Compute live HFT metrics
-        
-        # 1. Limit Order Fill Rate
-        vol_touched = self.hft_metrics["volume_sent_touched"]
-        vol_executed = self.hft_metrics["volume_executed"]
-        fill_rate = vol_executed / vol_touched if vol_touched > 0.0 else 1.0
-        
-        # 2. MTM Post-Fill (1s, 5s, 15s)
-        all_mtm_trades = self.hft_metrics["completed_mtm_trades"] + self.hft_metrics["pending_mtm_trades"]
-        mtms_1s = [t["mtm_1s"] for t in all_mtm_trades if t["mtm_1s"] is not None]
-        mtms_5s = [t["mtm_5s"] for t in all_mtm_trades if t["mtm_5s"] is not None]
-        mtms_15s = [t["mtm_15s"] for t in all_mtm_trades if t["mtm_15s"] is not None]
-        
-        avg_mtm_1s = sum(mtms_1s) / len(mtms_1s) if mtms_1s else 0.0
-        avg_mtm_5s = sum(mtms_5s) / len(mtms_5s) if mtms_5s else 0.0
-        avg_mtm_15s = sum(mtms_15s) / len(mtms_15s) if mtms_15s else 0.0
-        
-        # 3. Edge-to-Slippage Ratio
-        tot_edge = self.hft_metrics["total_taker_edge"]
-        tot_slip = self.hft_metrics["total_taker_slippage"]
-        es_ratio = tot_edge / tot_slip if tot_slip > 0.0 else (99.9 if tot_edge > 0.0 else 0.0)
-        
-        # 4. PnL Divergence (walk the L2 order book bids/asks for precise liquidation)
-        liq_val = 0.0
-        if pos_qty_yes > 0.0:
-            bids = self.shadow_book.get_sorted_bids()
-            remaining = pos_qty_yes
-            for p, q in bids:
-                fill = min(remaining, q)
-                liq_val += fill * p
-                remaining -= fill
-                if remaining <= 0.0:
-                    break
-            if remaining > 0.0:
-                last_p = bids[-1][0] if bids else 0.0
-                liq_val += remaining * last_p
-                
-        if pos_qty_no > 0.0:
-            asks = self.shadow_book.get_sorted_asks()
-            remaining = pos_qty_no
-            for p, q in asks:
-                fill = min(remaining, q)
-                liq_val += fill * (1.0 - p) # Complementary NO price walk
-                remaining -= fill
-                if remaining <= 0.0:
-                    break
-            if remaining > 0.0:
-                last_p = asks[-1][0] if asks else 1.0
-                liq_val += remaining * (1.0 - last_p)
-                
-        pnl_liq = cash + liq_val - self.config.arbitrage.INITIAL_CAPITAL
-        pnl_mid = pnl
-        pnl_divergence = pnl_mid - pnl_liq
-        
-        # 5. Order-to-Trade Ratio (OTR)
-        total_msgs = self.hft_metrics["total_orders_sent"] + self.hft_metrics["total_orders_cancelled"]
-        otr = total_msgs / self.total_trades if self.total_trades > 0 else 0.0
-        
         router = self.engine.execution_router
 
-        hft_payload = {
-            "fill_rate": fill_rate,
-            "avg_mtm_1s": avg_mtm_1s,
-            "avg_mtm_5s": avg_mtm_5s,
-            "avg_mtm_15s": avg_mtm_15s,
-            "es_ratio": es_ratio,
-            "pnl_mid": pnl_mid,
-            "pnl_liq": pnl_liq,
-            "pnl_divergence": pnl_divergence,
-            "otr": otr,
-            "total_orders_sent": self.hft_metrics["total_orders_sent"],
-            "total_orders_cancelled": self.hft_metrics["total_orders_cancelled"],
-            "tps": self.hft_metrics.get("tps", 0.0)
-        }
-            
         state = {
             "type": "portfolio_state",
             "ticker": self.config.TICKER,
@@ -496,7 +400,9 @@ class LiveOrchestrator:
             "signal_edge": router.edge,
             "entries": router.entries,
             "max_entries": router.max_entries,
-            "hft_metrics": hft_payload
+            "health": bot_health(t_now, self.spot_feed.last_updated, self.spot_feed.is_connected,
+                                 getattr(self, "_last_book_ts", 0.0), self.hft_metrics.get("tps", 0.0),
+                                 bool(self.binance_feed and self.binance_feed.is_fresh), self.paper_queue),
         }
         self.web_server.update_state(state)
 
@@ -547,6 +453,7 @@ class LiveOrchestrator:
 
         t_now = time.time()
         self._tick_count_tps += 1
+        self._last_book_ts = t_now
 
         # Check if the active expiry has changed. If so, immediately reset the smoothed probability and strategy state.
         current_expiry = self.strike_manager.expiration_timestamp if self.strike_manager else None
@@ -606,7 +513,9 @@ class LiveOrchestrator:
 
         # Reconcile local shadow order book
         ofi = self.shadow_book.update_book(bids, asks, is_snapshot, timestamp=t_now)
-        
+        # Orders in flight meet this book, before any new signal is evaluated
+        await self.paper_queue.step(t_now)
+
         # Update MTM Post-Fill calculations for both Maker and Taker trades
         top_b_mtm, top_a_mtm = self.shadow_book.get_market_top_of_book()
         if top_b_mtm and top_a_mtm:
@@ -751,7 +660,8 @@ class LiveOrchestrator:
         context_state = {"timestamp": t_now, "strike_price": active_strike}
         p_signal = last_minute_probability(self.spot_feed.ticks, active_strike, t_now,
                                            self.market_manager.current_expiry)
-        instructions = self.engine.evaluate_and_route(context, p_hat=p_signal)
+        # One order in flight at a time, as in the backtest runner
+        instructions = [] if self.paper_queue.busy else self.engine.evaluate_and_route(context, p_hat=p_signal)
 
         # Format diagnostic decision for the dashboard
         router = self.engine.execution_router
@@ -777,34 +687,34 @@ class LiveOrchestrator:
                 self.hft_metrics["total_orders_sent"] += 1
                 self.hft_metrics["total_orders_cancelled"] += 1
                 
-            res = await self.client.process_instruction(instr, context_state)
-            
-            # Every signal is logged, filled or not: the out-of-sample check needs both.
-            p_mkt_exec = self._get_market_implied_price(p_yes)
-            self.recorder.record_signal(
-                timestamp=t_now,
-                spot_price=spot,
-                strike=active_strike,
-                model_prob=p_signal,
-                implied_prob=p_mkt_exec if p_mkt_exec is not None else p_signal,
-                kelly_size=res.get("qty", instr.qty),
-                status=f"LASTMIN_{instr.side}" + ("" if res.get("success") else f"_{res.get('reason', 'FAILED')}")
-            )
-            if res.get("success"):
-                self.total_trades += 1
-                self.log_message("info", f"[LASTMIN] p={p_signal:.3f} Executed {instr.side} | Size: {res['qty']:.2f} | Price: {res['price']:.4f}")
-                
-                self.hft_metrics["total_taker_edge"] += abs(p_yes - res["price"] if p_yes is not None else 0.0)
-                self.hft_metrics["total_taker_trades"] += 1
-                
-                self.hft_metrics["pending_mtm_trades"].append({
-                    "timestamp": t_now,
-                    "side": res["side"],
-                    "exec_price": res["price"],
-                    "mtm_1s": None,
-                    "mtm_5s": None,
-                    "mtm_15s": None
-                })
+            def on_done(instr, res, lat, t_sig=t_now, spot=spot, k=active_strike, p=p_signal, p_yes=p_yes):
+                # Every signal is logged, filled or not: the out-of-sample check needs both.
+                p_mkt_exec = self._get_market_implied_price(p_yes)
+                self.recorder.record_signal(
+                    timestamp=t_sig,
+                    spot_price=spot,
+                    strike=k,
+                    model_prob=p,
+                    implied_prob=p_mkt_exec if p_mkt_exec is not None else p,
+                    kelly_size=res.get("qty", instr.qty),
+                    status=f"LASTMIN_{instr.side}" + ("" if res.get("success") else f"_{res.get('reason', 'FAILED')}")
+                )
+                if res.get("success"):
+                    self.total_trades += 1
+                    self.log_message("info", f"[LASTMIN] p={p:.3f} Executed {instr.side} after {lat * 1000:.0f} ms | "
+                                             f"Size: {res['qty']:.2f} | Price: {res['price']:.4f}")
+                    self.hft_metrics["total_taker_edge"] += abs(p_yes - res["price"] if p_yes is not None else 0.0)
+                    self.hft_metrics["total_taker_trades"] += 1
+                    self.hft_metrics["pending_mtm_trades"].append({
+                        "timestamp": time.time(),
+                        "side": res["side"],
+                        "exec_price": res["price"],
+                        "mtm_1s": None,
+                        "mtm_5s": None,
+                        "mtm_15s": None
+                    })
+
+            self.paper_queue.submit(instr, context_state, t_now, self.market_manager.current_expiry, on_done)
 
         # Get Implied Market price and Edge — use REAL market book (q_real), never depleted
         p_mkt = self._get_market_implied_price(p_yes)
@@ -897,6 +807,7 @@ class LiveOrchestrator:
                             )
 
                             resolved_yes = settle_spot >= settlement_strike
+                            self.paper_queue.settle(expiry_time, resolved_yes, self.recorder.log_dir)
 
                             # Fail-safe: whatever we reconstructed, the venue's own resolution
                             # is the truth. Check it once it is published and correct the book.
@@ -975,6 +886,10 @@ class LiveOrchestrator:
                     self.strategy.reset()
                     if hasattr(self.engine, "reset"):
                         self.engine.reset()
+                    # ponytail: the feed leaves the old market ROLLOVER_PREEMPT_SEC (5 s) early, so
+                    # orders still in flight are booked as unfilled though the venue would match
+                    # them; keep the old book alive until expiry if ROLLOVER counts get material.
+                    self.paper_queue.drop()
 
 
                     # 3. Restart CLOB feed to subscribe to new tokens
@@ -1072,44 +987,10 @@ class LiveOrchestrator:
                 logger.error(f"UI heartbeat error: {e}")
             await asyncio.sleep(0.33)
 
-def select_strategy_interactively(default_strategy: str) -> str:
-    """
-    Prompts the user in the console to choose the active pricing strategy on startup.
-    Supports default fallback if input is empty or if stdin is not a TTY.
-    """
-    import sys
-    if not sys.stdin.isatty():
-        return default_strategy
-        
-    print("\n" + "="*56)
-    print("      POLYMARKET V2: ACTIVE STRATEGY SELECTION      ")
-    print("="*56)
-    print("  [1] Hawkes-Driven Merton (New Stochastic Intensity) [DEFAULT]")
-    print("  [2] Legacy Merton (Posterior OFI Logit-Shift)")
-    print("-"*56)
-    
-    try:
-        choice = input(f"Select strategy [1 or 2, default '1']: ").strip()
-        if not choice:
-            return "merton"
-        if choice == "1":
-            return "merton"
-        elif choice == "2":
-            return "legacy_merton"
-        elif choice.lower() in ["merton", "legacy_merton"]:
-            return choice.lower()
-        else:
-            print(f"Invalid choice. Falling back to default: '{default_strategy}'\n")
-            return default_strategy
-    except (KeyboardInterrupt, SystemExit):
-        raise
-    except Exception:
-        return default_strategy
-
 async def main_async():
     config = SystemConfig()
     
-    # ── Interactive Strategy Selection ──
+    # --strategy picks the display pricer (only 'merton' exists; it does not trade)
     cli_strategy = None
     for arg in sys.argv:
         if arg.startswith("--strategy="):
@@ -1117,10 +998,7 @@ async def main_async():
         elif arg == "--strategy" and sys.argv.index(arg) + 1 < len(sys.argv):
             cli_strategy = sys.argv[sys.argv.index(arg) + 1]
             
-    if cli_strategy:
-        strategy_name = cli_strategy
-    else:
-        strategy_name = select_strategy_interactively(config.STRATEGY_NAME)
+    strategy_name = cli_strategy or config.STRATEGY_NAME
         
     config.__dict__["STRATEGY_NAME"] = strategy_name
     print(f"\n>>> Starting Polymarket V2 with strategy: {strategy_name.upper()} <<<\n")

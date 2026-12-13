@@ -90,6 +90,30 @@ async def main():
     assert abs(client.cash_balance - (cash + 60.0)) < 1e-9 and client.get_position_size("YES") == 0.0
     print("[OK] position held to expiry settles at 1.00 per contract")
 
+    # 7. Latency: the order meets the book as it is when it arrives, not the signal's book,
+    #    and probes price the same IOC at each delay without consuming anything.
+    import os, csv, tempfile
+    from src.execution.clients import PaperOrderQueue, PROBE_DELAYS
+    book = ShadowOrderBook()                  # fresh book: section 5 consumed the 0.47 level
+    book.update_book(BIDS, ASKS, is_snapshot=True)
+    client.shadow_book = book
+    q = PaperOrderQueue(client, cfg)
+    got = []
+    q.submit(i, {"strike_price": 100.0, "volatility": 0.0}, 0.0, 300.0, lambda ins, res, lat: got.append((res, lat)))
+    assert q.busy and not got
+    book.update_book([], [(0.47, 0.0)], is_snapshot=False)      # the 0.47 ask is gone meanwhile
+    await q.step(5.0)                                            # past every latency and probe
+    (res, lat), = got
+    assert not q.busy and 0.0 < lat <= cfg.arbitrage.PAPER_LATENCY_MAX_MS / 1000
+    assert not res["success"] and res["reason"] == "IOC_FILL_TOO_SMALL", res
+    d = tempfile.mkdtemp()
+    q.settle(300.0, True, d)
+    rows = list(csv.DictReader(open(os.path.join(d, "probes.csv"))))
+    assert [int(r["delay_ms"]) for r in rows] == [int(x * 1000) for x in PROBE_DELAYS]
+    assert float(rows[0]["fill_qty"]) == 60.0 and float(rows[-1]["fill_qty"]) == 0.0, rows
+    assert abs(float(rows[0]["fee"]) - cfg.arbitrage.TAKER_FEE_MULTIPLIER * 0.47 * 0.53) < 1e-12
+    print("[OK] delayed order meets the later book; probes: 60 at 0 ms, nothing once the ask left")
+
     print("\n=== Last-minute rule verified ===")
 
 

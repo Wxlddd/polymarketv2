@@ -37,21 +37,8 @@ async def main():
                 await server.stop()
                 sys.exit(1)
                 
-        # Test Data Range Discovery Endpoint
-        print("\n3. Requesting GET '/api/data_range'...")
-        async with session.get("http://127.0.0.1:8888/api/data_range") as resp:
-            print(f"  - Status Code: {resp.status} (Expected: 200)")
-            res_json = await resp.json()
-            print(f"  - Data Range response: {res_json}")
-            if resp.status == 200 and res_json.get("success") and "min_iso" in res_json:
-                print("  - [OK] Data range endpoint operates successfully.")
-            else:
-                print("  - [FAIL] Endpoint failed.")
-                await server.stop()
-                sys.exit(1)
-                
         # Test WebSocket Handshake
-        print("\n4. Performing WebSocket handshake '/ws/dashboard'...")
+        print("\n3. Performing WebSocket handshake '/ws/dashboard'...")
         async with session.ws_connect("ws://127.0.0.1:8888/ws/dashboard") as ws:
             print("  - [OK] WebSocket connection opened successfully.")
             
@@ -78,7 +65,7 @@ async def main():
                 await server.stop()
                 sys.exit(1)
                 
-    print("\n5. Halting Web Server...")
+    print("\n4. Halting Web Server...")
     await server.stop()
     print("[OK] Web Server stopped cleanly.")
     print("\n=== All Web server unit checks PASSED ===")

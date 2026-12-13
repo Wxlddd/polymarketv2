@@ -12,6 +12,14 @@ class PolymarketConfig:
     # WebSocket Spot Feed settings (relay of Chainlink Oracle CEX median)
     INTERNAL_WSS_URL: str = field(default_factory=lambda: os.getenv("POLYMARKET_WSS_URL", "wss://ws-live-data.polymarket.com/"))
     INTERNAL_SUBSCRIBE_PAYLOAD: str = field(default_factory=lambda: os.getenv("POLYMARKET_WS_PAYLOAD", '{"type": "subscribe", "topic": "crypto_prices_chainlink"}'))
+    # The RTDS price topics above moved to PolyBolt (late 2026), which needs CLOB API credentials
+    # and, for the Chainlink provider, a Chainlink Data Streams key. With all four set the oracle
+    # feed uses PolyBolt; without them it stays on the old URL, which no longer sends prices.
+    POLYBOLT_URL: str = field(default_factory=lambda: os.getenv("POLYBOLT_URL", "wss://ws-live-v2.polymarket.com/ws"))
+    CLOB_API_KEY: str = field(default_factory=lambda: os.getenv("CLOB_API_KEY", ""))
+    CLOB_API_SECRET: str = field(default_factory=lambda: os.getenv("CLOB_API_SECRET", ""))
+    CLOB_API_PASSPHRASE: str = field(default_factory=lambda: os.getenv("CLOB_API_PASSPHRASE", ""))
+    CHAINLINK_API_KEY: str = field(default_factory=lambda: os.getenv("CHAINLINK_API_KEY", ""))
 
     # Polymarket CLOB Order Book WS & REST URL
     WS_URL: str = field(default_factory=lambda: os.getenv("CLOB_WS_URL", "wss://ws-subscriptions-clob.polymarket.com/ws/market"))
@@ -80,8 +88,14 @@ class ArbitrageConfig:
     """Trading and capital sizing configurations."""
     INITIAL_CAPITAL: float = field(default_factory=lambda: float(os.getenv("INITIAL_CAPITAL", "10000.0")))
     GAS_FEE_USD: float = field(default_factory=lambda: float(os.getenv("GAS_FEE_USD", "0.03")))
-    TAKER_FEE_MULTIPLIER: float = field(default_factory=lambda: float(os.getenv("TAKER_FEE_MULTIPLIER", "0.072")))
+    # Taker fee per contract = rate * p * (1 - p), the market's feeSchedule.rate on Gamma:
+    # 0.05 for BTC 5m/15m, 0.01 for the daily (Dec 2026, docs.polymarket.com/trading/fees).
+    TAKER_FEE_MULTIPLIER: float = field(default_factory=lambda: float(os.getenv("TAKER_FEE_MULTIPLIER", "0.05")))
     MIN_ORDER_USD: float = field(default_factory=lambda: float(os.getenv("MIN_ORDER_USD", "1.0")))
+    # Paper order latency (signal -> match), lognormal: median * exp(sigma * N(0,1)), capped.
+    PAPER_LATENCY_MEDIAN_MS: float = field(default_factory=lambda: float(os.getenv("PAPER_LATENCY_MEDIAN_MS", "300")))
+    PAPER_LATENCY_SIGMA: float = field(default_factory=lambda: float(os.getenv("PAPER_LATENCY_SIGMA", "0.6")))
+    PAPER_LATENCY_MAX_MS: float = field(default_factory=lambda: float(os.getenv("PAPER_LATENCY_MAX_MS", "3000")))
 
 @dataclass(frozen=True)
 class LastMinuteConfig:
@@ -95,9 +109,9 @@ class LastMinuteConfig:
 
 @dataclass(frozen=True)
 class DailyConfig:
-    """The daily 'Bitcoin Up or Down on <date>' market (daily_main.py). Binance 1m close at
-    12:00 ET decides it. Not tuned: scratch/daily_bt.py used a 6c edge before fees, and the
-    router ignores fees, so EDGE adds ~1c. Judge it only on data recorded after this change."""
+    """The daily 'Bitcoin Up or Down on <date>' market (daily_main.py), Chainlink 60s TWAP at
+    12:00 ET since 2026-11-18. Not tuned: scratch/daily_bt.py (on the older Binance-close contract)
+    used a 6c edge before fees, and the router ignores fees, so EDGE adds ~1c."""
     MODEL: str = field(default_factory=lambda: os.getenv("DAILY_MODEL", "fhs"))
     EDGE: float = field(default_factory=lambda: float(os.getenv("DAILY_EDGE", "0.07")))
     TAU_MIN_SEC: float = field(default_factory=lambda: float(os.getenv("DAILY_TAU_MIN_SEC", "5.0")))
