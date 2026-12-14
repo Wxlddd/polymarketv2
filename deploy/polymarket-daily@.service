@@ -1,7 +1,8 @@
 [Unit]
 Description=polymarketv2 paper: daily TWAP market, model %i
 After=network-online.target wg-quick@wgvpn.service
-Wants=network-online.target wg-quick@wgvpn.service
+# The VPN is not pulled in: polyvpn_nft.sh routes through it only while wg-quick@wgvpn is enabled
+Wants=network-online.target
 
 [Service]
 User=azureuser
