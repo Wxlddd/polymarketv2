@@ -28,6 +28,7 @@ done
 # Drop every line of ours before re-adding them ('polymarketv2/' missed the report line, which piled up once per deploy)
 ( crontab -l 2>/dev/null | grep -v 'polymarketv2' ;
   echo "0 8 * * * cd $DIR && set -a && . \$HOME/.telegram.env && set +a && .venv/bin/python tools/report.py --send >> \$HOME/polymarketv2_report.log 2>&1" ;
-  echo "0 3 * * * bash $DIR/deploy/sync_drive.sh >> \$HOME/polymarketv2_sync.log 2>&1" ) | crontab -
+  echo "0 3 * * * bash $DIR/deploy/sync_drive.sh >> \$HOME/polymarketv2_sync.log 2>&1" ;
+  echo "*/5 * * * * bash $DIR/deploy/watchdog.sh >> \$HOME/polymarketv2_watchdog.log 2>&1" ) | crontab -
 systemctl list-units 'polymarket*' --no-legend --plain
 EOF
