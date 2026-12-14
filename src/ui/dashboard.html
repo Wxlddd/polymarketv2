@@ -694,7 +694,10 @@
     // oracle printed. Zero means we are pricing exactly on the oracle.
     if (state.ext_price) {
       const lead = (state.spot_price ?? 0) - (state.oracle_price ?? 0);
-      els.tblExt.textContent = '$' + fmt(state.ext_price, 2) + (Math.abs(lead) >= 0.01 ? ` (${lead >= 0 ? '+' : ''}${lead.toFixed(2)})` : '');
+      // the lead always takes its own line (blank when zero), so the row height and column widths do not jump
+      const leadTxt = Math.abs(lead) >= 0.01 ? `(${lead >= 0 ? '+' : ''}${lead.toFixed(2)})` : '\u00a0';
+      els.tblExt.innerHTML = '$' + fmt(state.ext_price, 2) + `<br><span style="font-size:0.85em">${leadTxt}</span>`;
+      els.tblExt.style.minWidth = '9.5em';
       els.tblExt.className = 'num ' + (state.ext_live ? (Math.abs(lead) >= 0.01 ? (lead > 0 ? 'green' : 'red') : 'white') : 'dim');
       els.tblExt.title = state.ext_live ? 'external spot live; the bracket is the lead over the oracle' : 'external feed stale: pricing on the raw oracle';
     } else {
