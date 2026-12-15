@@ -285,6 +285,15 @@ class ClobOrderBookFeed:
                 await asyncio.sleep(delay)
                 delay = min(delay * 2.0, max_delay)
 
+    @staticmethod
+    def _exch_ts(ev: dict) -> Optional[float]:
+        """The event's exchange timestamp in seconds (the feed sends ms), None if absent."""
+        try:
+            raw = float(ev.get("timestamp"))
+        except (TypeError, ValueError):
+            return None
+        return raw / 1000.0 if raw > 1e11 else raw
+
     async def _process_message(self, message: str) -> None:
         try:
             data = json.loads(message)
@@ -316,7 +325,7 @@ class ClobOrderBookFeed:
                                 asks.append((float(a[0]), float(a[1])))
 
                         if bids or asks:
-                            result = self.book_callback(bids, asks, is_snapshot=True)
+                            result = self.book_callback(bids, asks, is_snapshot=True, exch_ts=self._exch_ts(ev))
                             if inspect.iscoroutine(result):
                                 await result
                 
@@ -338,7 +347,7 @@ class ClobOrderBookFeed:
                                 yes_asks.append((price, qty))
                                 
                     if yes_bids or yes_asks:
-                        result = self.book_callback(yes_bids, yes_asks, is_snapshot=False)
+                        result = self.book_callback(yes_bids, yes_asks, is_snapshot=False, exch_ts=self._exch_ts(ev))
                         if inspect.iscoroutine(result):
                             await result
 
@@ -351,13 +360,7 @@ class ClobOrderBookFeed:
                         except (TypeError, ValueError):
                             continue
                         side = str(ev.get("side", "")).upper()
-                        exch_ts = None
-                        try:
-                            raw_ts = float(ev.get("timestamp"))
-                            exch_ts = raw_ts / 1000.0 if raw_ts > 1e11 else raw_ts  # ms vs s
-                        except (TypeError, ValueError):
-                            pass
-                        result = self.trade_callback(price, size, side, exch_ts)
+                        result = self.trade_callback(price, size, side, self._exch_ts(ev))
                         if inspect.iscoroutine(result):
                             await result
         except Exception as e:

@@ -37,13 +37,13 @@ ChainlinkSpotFeed (WS)      ClobOrderBookFeed (WS, YES token only)
         └──────────┬──────────────┘
      LiveOrchestrator._clob_callback()                         main.py
      ShadowOrderBook.update_book()          -> OFI, V_hist/V_cons reconcile
-     MertonStrategy.get_probability()       -> raw p_yes (dashboard / logs only)
-     time-based EMA (half-life min(EMA_HALFLIFE_SEC, tau/10))
-     twap.last_minute_probability()         -> p_signal, oracle ticks only, None outside the final minute
      PaperOrderQueue.step(now)              -> orders whose sampled latency elapsed meet THIS book (awaited)
-     ExecutionEngine.evaluate_and_route(context, p_hat=p_signal) -> 0 or 1 IOC instruction (none while one is in flight)
-     PaperOrderQueue.submit()               -> due at now + lognormal latency; probed at 0/250/1000/2000 ms
-     DataRecorder.record_tick / record_signal (every signal, filled or not) / record_trade
+     DataRecorder.record_tick               -> incl. exchange_ts (lag = timestamp - exchange_ts)
+     only inside [TAU_MIN, TAU_MAX] and when lag <= BOOK_MAX_LAG_SEC:
+       twap.last_minute_probability()       -> p_signal, oracle ticks only
+       ExecutionEngine.evaluate_and_route(context, p_hat=p_signal) -> 0 or 1 IOC instruction (none while one is in flight)
+       PaperOrderQueue.submit()             -> due at now + lognormal latency; probed at 0/250/1000/2000 ms
+     every DISPLAY_EVERY_SEC (0.25 s): vol, MertonStrategy.get_probability + EMA, console, dashboard (display only)
 ClobOrderBookFeed trade prints -> DataRecorder.record_print (recorded only)
 ```
 
@@ -92,6 +92,7 @@ Polymarket moved the RTDS price topics to PolyBolt (`wss://ws-live-v2.polymarket
 - **YES-only CLOB subscription.** NO prices are `1 − p_YES`. Subscribing to both tokens mixes NO bids into the top of book.
 - **V_hist vs V_cons.** `get_market_top_of_book()` reads the untouched feed state; `get_sorted_bids/asks()` return `V_hist − V_cons`. Paper fills go through `paper_execute()` only.
 - **Contract convention is dated.** Cycles starting at or after `twap.TWAP_SINCE` (2026-08-07 00:00 UTC) resolve on the 60 s oracle TWAP (strike = TWAP of the minute before start, settlement = TWAP of the last minute, "greater than or equal"); earlier cycles on the first oracle print at the boundary. Always go through `twap.strike_price` / `settlement_price`.
+- **Keep the per-event path cheap; never route on a stale book.** The CLOB feed sends 1000–3000 events/s around boundaries and in the final minute. Until 2026-12-15 every event ran Merton pricing (~1 ms), the feed backlogged and the book was read 4–30 s late (up to 47 s), so the fresh oracle produced fake edges and all 5m paper PnL before then is invalid. Anything that is not book, paper queue, recording or the rule goes in the throttled display update. Even a bare receiver sees ~1 s upstream delay in bursts, hence the `BOOK_MAX_LAG_SEC` guard (both bots). The backtest runner has no feed-lag model: recorded `timestamp` is local receive time, so data recorded with a backlog carries it.
 - **Awaited execution, never a sleep.** `_clob_callback` awaits `PaperOrderQueue.step` so fills are in V_cons before the next tick. Never `sleep` inside the book callback: it blocks the feed reader, and the order then meets its own signal's book (the paper had zero real latency until 2026-12-13 because of this).
 - **Strike guard.** `MarketContext.strike_price is None` ⇒ strategy returns `None` and the router cancels everything (`SAFE`).
 - **`strategy.get_probability` runs exactly once per tick.** `MicrostructuralState.update_state` adds the tick's OFI shock on every call; a second call at the same timestamp (dt = 0) double-counts the Hawkes excitation.

@@ -73,7 +73,8 @@ class DataRecorder(IDataRecorder):
             ('is_snapshot', pa.bool_()),
             # spot_price is what we priced with; these two say where it came from.
             ('oracle_price', pa.float64()),   # raw Chainlink print
-            ('ext_price', pa.float64())       # external spot (Binance mid), null if absent
+            ('ext_price', pa.float64()),      # external spot (Binance mid), null if absent
+            ('exchange_ts', pa.float64())     # the book event's exchange time: timestamp - exchange_ts is the feed lag
         ])
         self.writer = None
 
@@ -94,6 +95,10 @@ class DataRecorder(IDataRecorder):
         
     def _check_and_rollover_date(self) -> None:
         """Midnight rollover: Dynamically switches the log directory if the date changes."""
+        now = time.time()
+        if now < getattr(self, "_date_checked_until", 0.0):   # called per tick: check once a second
+            return
+        self._date_checked_until = now + 1.0
         today_str = datetime.now().strftime("%Y-%m-%d")
         if today_str != self.current_date:
             # 1. Flush any buffered ticks first
@@ -170,7 +175,8 @@ class DataRecorder(IDataRecorder):
         top_ask: Optional[Tuple[float, float]] = None,
         is_snapshot: bool = False,
         oracle_price: Optional[float] = None,
-        ext_price: Optional[float] = None
+        ext_price: Optional[float] = None,
+        exchange_ts: Optional[float] = None
     ) -> None:
         """
         Logs a single market tick. bids_l2/asks_l2 are the raw feed update (needed to replay
@@ -193,7 +199,8 @@ class DataRecorder(IDataRecorder):
             "asks_l2": json.dumps(asks_l2),
             "is_snapshot": bool(is_snapshot),
             "oracle_price": float(oracle_price) if oracle_price is not None else None,
-            "ext_price": float(ext_price) if ext_price is not None else None
+            "ext_price": float(ext_price) if ext_price is not None else None,
+            "exchange_ts": float(exchange_ts) if exchange_ts is not None else None
         }
 
         self.tick_buffer.append(tick)

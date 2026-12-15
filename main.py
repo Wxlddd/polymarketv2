@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 from logging.handlers import RotatingFileHandler
 import os
 import sys
@@ -75,19 +76,7 @@ class LiveOrchestrator:
         self.total_trades = 0
         self._last_console_log_time = 0.0
         
-        # Initialize HFT performance, toxicity and queue priority metrics
-        self.hft_metrics = {
-            "volume_sent_touched": 0.0,
-            "volume_executed": 0.0,
-            "pending_mtm_trades": [],   # List[dict]: {"timestamp", "side", "exec_price", "mtm_1s", "mtm_5s", "mtm_15s"}
-            "completed_mtm_trades": [], # List[dict]: historical resolved MTM trades
-            "total_taker_edge": 0.0,
-            "total_taker_slippage": 0.0,
-            "total_taker_trades": 0,
-            "total_orders_sent": 0,
-            "total_orders_cancelled": 0,
-            "tps": 0.0
-        }
+        self.hft_metrics = {"tps": 0.0}   # book events per second, for BOT HEALTH
         self._tick_count_tps = 0
         self._last_tps_time = time.time()
         # Minimum interval (seconds) between full shadow-book resets to prevent
@@ -232,13 +221,10 @@ class LiveOrchestrator:
             return
         self.log_message("warning", f"[Reconcile] {slug} still unresolved after 20 min; booking left as is.")
 
-    def _record_without_trading(self, t_now: float, bids, asks, is_snapshot: bool) -> None:
-        """Records a book update in the states where we cannot trade it: before the first
-        cycle boundary, and whenever the strike or the spot feed is missing.
-
-        Pricing is deliberately not run here — get_probability is once-per-tick by
-        contract — but the book, the shadow book and the vol calibrator all stay current.
-        """
+    def _record_without_trading(self, t_now: float, bids, asks, is_snapshot: bool,
+                                exch_ts: Optional[float] = None) -> None:
+        """Records a book update in the states where we cannot trade it (spot feed or strike
+        missing). No pricing here: the book and the shadow book stay current, nothing more."""
         spot = self.spot_feed.price
         if spot is None:
             return
@@ -248,13 +234,12 @@ class LiveOrchestrator:
             else:
                 self._last_snapshot_ts = t_now
         ofi = self.shadow_book.update_book(bids, asks, is_snapshot, timestamp=t_now)
-        self.strategy.vol_calibrator.add_tick(spot, t_now)
-        vol = self.strategy.vol_calibrator.calculate_volatility(self.config.merton.DEFAULT_SIGMA)
         top_b, top_a = self.shadow_book.get_market_top_of_book()
-        self.recorder.record_tick(t_now, spot, ofi, vol, bids, asks,
+        self.recorder.record_tick(t_now, spot, ofi, getattr(self, "_vol", 0.0), bids, asks,
                                   top_bid=top_b, top_ask=top_a, is_snapshot=is_snapshot,
                                   oracle_price=spot,
-                                  ext_price=self.binance_feed.price if self.binance_feed else None)
+                                  ext_price=self.binance_feed.price if self.binance_feed else None,
+                                  exchange_ts=exch_ts)
 
     def _pricing_spot(self, oracle_spot: Optional[float]) -> Optional[float]:
         """Spot to price with: the oracle carried forward by the Binance move since the
@@ -446,14 +431,24 @@ class LiveOrchestrator:
         t_now = time.time()
         self.recorder.record_print(t_now, price, size, side, exchange_ts)
 
-    async def _clob_callback(self, bids: List[Tuple[float, float]], asks: List[Tuple[float, float]], is_snapshot: bool) -> None:
-        """Callback triggered on each CLOB Order book tick arrival."""
+    async def _clob_callback(self, bids: List[Tuple[float, float]], asks: List[Tuple[float, float]],
+                             is_snapshot: bool, exch_ts: Optional[float] = None) -> None:
+        """Every book event: keep it cheap. The feed sends ~1000 events/s; when this callback cost
+        ~1 ms each the feed backlogged and the book was read 4-30 s late, which a fresh oracle
+        turned into fake 25-point edges. Per event: the book, orders in flight, the recording.
+        The last-minute rule runs only in its window and on a fresh book; the display pricing
+        (Merton, vol, dashboard, console) at most every DISPLAY_EVERY_SEC."""
         if not self.is_running:
             return
 
         t_now = time.time()
         self._tick_count_tps += 1
-        self._last_book_ts = t_now
+        # the age the dashboard shows is the age of the book data itself, not of its arrival
+        self._last_book_ts = exch_ts or t_now
+        lag = t_now - exch_ts if exch_ts else None
+        if lag is not None and lag > 2.0 and t_now - getattr(self, "_last_lag_log", 0.0) >= 60.0:
+            self._last_lag_log = t_now
+            self.log_message("warning", f"[BookLag] book {lag:.1f}s behind the exchange: not trading on it")
 
         # Check if the active expiry has changed. If so, immediately reset the smoothed probability and strategy state.
         current_expiry = self.strike_manager.expiration_timestamp if self.strike_manager else None
@@ -463,14 +458,11 @@ class LiveOrchestrator:
                 self._smoothed_p_yes = None
                 self._smoothed_p_yes_ts = 0.0
                 self.strategy.reset()
-                self.log_message("info", f"[Reset] New expiry cycle detected in CLOB callback: {current_expiry}. Resetting smoothed probability and strategy state.")
 
         # Guard: If the current time is at or past the expiration of the current cycle,
         # we have expired. Do not simulate fills, do not quote, do not execute anything.
         if self.strike_manager and t_now >= self.strike_manager.expiration_timestamp:
             return
-
-
 
         # Periodic diagnostic warnings if we are missing critical feeds to proceed
         if self.spot_feed.price is None or self.strike_manager is None:
@@ -484,12 +476,12 @@ class LiveOrchestrator:
             # The book is still perfectly good data even when we cannot price it. A dead
             # spot feed once left the strike unresolved for 99 minutes and every one of
             # those book updates was thrown away.
-            self._record_without_trading(t_now, bids, asks, is_snapshot)
+            self._record_without_trading(t_now, bids, asks, is_snapshot, exch_ts)
             return
-            
+
         oracle_spot = self.spot_feed.price
         spot = self._pricing_spot(oracle_spot)
-        
+
         # Deduplicate rapid-fire CLOB snapshot bursts (reconnect storms).
         # Multiple book_snapshot events within 1s each reset q_shadow to full
         # liquidity, letting the engine fire identical trades 6× in 85ms.
@@ -504,48 +496,8 @@ class LiveOrchestrator:
         ofi = self.shadow_book.update_book(bids, asks, is_snapshot, timestamp=t_now)
         # Orders in flight meet this book, before any new signal is evaluated
         await self.paper_queue.step(t_now)
+        top_b, top_a = self.shadow_book.get_market_top_of_book()
 
-        # Update MTM Post-Fill calculations for both Maker and Taker trades
-        top_b_mtm, top_a_mtm = self.shadow_book.get_market_top_of_book()
-        if top_b_mtm and top_a_mtm:
-            p_mid_mtm = 0.5 * (top_b_mtm[0] + top_a_mtm[0])
-            for trade in self.hft_metrics["pending_mtm_trades"][:]:
-                dt = t_now - trade["timestamp"]
-                
-                # Determine direction in YES terms
-                side = trade["side"]
-                exec_p = trade["exec_price"]
-                if side == "BUY_YES":
-                    dir_val = 1.0
-                    ref_p = exec_p
-                elif side == "BUY_NO":
-                    dir_val = -1.0
-                    ref_p = 1.0 - exec_p
-                elif side == "SELL_YES":
-                    dir_val = -1.0
-                    ref_p = exec_p
-                elif side == "SELL_NO":
-                    dir_val = 1.0
-                    ref_p = 1.0 - exec_p
-                else:
-                    dir_val = 1.0
-                    ref_p = exec_p
-                    
-                if trade["mtm_1s"] is None and dt >= 1.0:
-                    trade["mtm_1s"] = dir_val * (p_mid_mtm - ref_p)
-                if trade["mtm_5s"] is None and dt >= 5.0:
-                    trade["mtm_5s"] = dir_val * (p_mid_mtm - ref_p)
-                if trade["mtm_15s"] is None and dt >= 15.0:
-                    trade["mtm_15s"] = dir_val * (p_mid_mtm - ref_p)
-                    # Fully resolved, move to completed list
-                    try:
-                        self.hft_metrics["pending_mtm_trades"].remove(trade)
-                        self.hft_metrics["completed_mtm_trades"].append(trade)
-                        if len(self.hft_metrics["completed_mtm_trades"]) > 200:
-                            self.hft_metrics["completed_mtm_trades"].pop(0)
-                    except ValueError:
-                        pass
-        
         # Resolve active Strike Price only after the cycle has actually started
         if self.strike_manager and (self.strike_manager.presumed_strike is None or self.strike_manager.presumed_strike == 0.0):
             if self.market_manager.current_expiry is not None:
@@ -558,103 +510,56 @@ class LiveOrchestrator:
                             "info",
                             f"[StrikeManager] Strike = oracle TWAP of the 60s before cycle start: ${strike_price_val:,.2f}"
                         )
-                    
+
         active_strike = self.strike_manager.get_strike(t_now, spot)
         if active_strike is None or active_strike <= 0.0:
             if t_now - getattr(self, "_last_strike_wait_log_time", 0.0) >= 60.0:
                 self._last_strike_wait_log_time = t_now
                 self.log_message("warning", "[StrikeManager] Strike not known yet: not trading.")
             return
-        
-        # Calculate time remaining
+
         tau_sec = max(0.0, self.market_manager.current_expiry - t_now)
-        
+
         # Log position in the final 60 seconds before settlement
         if tau_sec <= 60.0 and not getattr(self, "logged_60s_position", False):
             q_yes = self.client.positions.get("YES", 0.0)
             q_no = self.client.positions.get("NO", 0.0)
-            net_q = q_yes - q_no
-            self.log_message("warning", f"POSITION_60S_BEFORE_SETTLE: Net Position: {net_q} (YES: {q_yes}, NO: {q_no})")
+            self.log_message("warning", f"POSITION_60S_BEFORE_SETTLE: Net Position: {q_yes - q_no} (YES: {q_yes}, NO: {q_no})")
             self.logged_60s_position = True
-        
-        # Calibrate volatility
-        self.strategy.vol_calibrator.add_tick(spot, t_now)
-        vol = self.strategy.vol_calibrator.calculate_volatility(self.config.merton.DEFAULT_SIGMA)
-        
-        # Construct MarketContext
-        context = MarketContext(
-            timestamp=t_now,
-            spot_price=spot,
-            strike_price=active_strike,
-            tau_seconds=tau_sec,
-            volatility=vol,
-            ofi=ofi,
-            bids_l2=self.shadow_book.get_sorted_bids(),
-            asks_l2=self.shadow_book.get_sorted_asks()
-        )
-        
-        # Price the contract that actually settles: the oracle TWAP of the final minute,
-        # not the spot at expiry. Inside that minute part of the average is already fixed,
-        # so the pricer sees an adjusted strike and the (smaller) variance of the rest.
-        # The engine keeps the real tau: its REDUCE/PANIC windows are wall-clock rules.
-        realized = None
-        if active_strike is not None and tau_sec < 60.0 and self.market_manager.current_expiry:
-            realized = oracle_twap(self.spot_feed.ticks,
-                                   self.market_manager.current_expiry - 60.0, t_now)
-        if active_strike is not None:
-            k_eff, tau_eff = contract_terms(active_strike, spot, tau_sec, realized)
-            pricing_context = MarketContext(
-                timestamp=t_now, spot_price=spot, strike_price=k_eff, tau_seconds=tau_eff,
-                volatility=vol, ofi=ofi, bids_l2=context.bids_l2, asks_l2=context.asks_l2)
-        else:
-            pricing_context = context
 
-        # Calculate Merton probability
-        p_yes_raw = self.strategy.get_probability(pricing_context)
-        
-        # Apply time-based EMA smoothing to p_yes.
-        # A fixed alpha (e.g. 0.05) was designed for 1 tick/s but CLOB delivers
-        # 10-20 ticks/s, compressing the effective smoothing window from ~30s to
-        # ~2-5s and letting raw OFI oscillations pass through almost unattenuated.
-        # Time-based formula: alpha = 1 - exp(-dt / T_half) ensures consistent
-        # smoothing regardless of tick rate.
-        if p_yes_raw is not None:
-            if not hasattr(self, "_smoothed_p_yes") or self._smoothed_p_yes is None:
-                self._smoothed_p_yes = p_yes_raw
-                self._smoothed_p_yes_ts = t_now
-            else:
-                base_halflife = self.config.merton.EMA_HALFLIFE_SEC
-                # Dynamically compress halflife as expiration approaches to prevent lag
-                # from keeping the probability stuck at ~0.50 when market collapses to 0/1.
-                # e.g., at tau=30s, halflife is at most 3.0s; at tau=5s, it is 0.5s.
-                halflife = min(base_halflife, max(0.1, tau_sec / 10.0))
-                
-                dt_ema = t_now - self._smoothed_p_yes_ts
-                alpha = 1.0 - (2.718281828 ** (-dt_ema / halflife)) if halflife > 0.0 else 1.0
-                self._smoothed_p_yes = alpha * p_yes_raw + (1.0 - alpha) * self._smoothed_p_yes
-                self._smoothed_p_yes_ts = t_now
-            p_yes = self._smoothed_p_yes
-        else:
-            p_yes = None
-        
         # Record tick: raw update (for replay) + reconciled top of book + snapshot flag
-        self.recorder.record_tick(t_now, spot, ofi, vol, bids, asks,
-                                  top_bid=top_b_mtm, top_ask=top_a_mtm, is_snapshot=is_snapshot,
+        self.recorder.record_tick(t_now, spot, ofi, getattr(self, "_vol", 0.0), bids, asks,
+                                  top_bid=top_b, top_ask=top_a, is_snapshot=is_snapshot,
                                   oracle_price=oracle_spot,
-                                  ext_price=self.binance_feed.price if self.binance_feed else None)
-        
-        p_mkt = self._get_market_implied_price(p_yes)
-        
-        # Last-minute rule: priced off the oracle alone, exactly as backtested.
-        context_state = {"timestamp": t_now, "strike_price": active_strike}
+                                  ext_price=self.binance_feed.price if self.binance_feed else None,
+                                  exchange_ts=exch_ts)
+
+        # ── Last-minute rule: priced off the oracle alone, exactly as backtested ──
+        lm = self.engine.execution_router
+        if lm.tau_min <= tau_sec <= lm.tau_max and not self.paper_queue.busy:
+            if lag is None or lag > self.config.arbitrage.BOOK_MAX_LAG_SEC:
+                self.latest_decision_ref[0] = {"side": "WAIT", "size": 0.0, "vwap": 0.0, "regime": None,
+                                               "expected_slippage_bps": 0.0, "ev": 0.0,
+                                               "reason": "book stale: " + (f"{lag:.1f}s behind" if lag is not None else "no exchange time")}
+            else:
+                self._route_last_minute(t_now, spot, active_strike, tau_sec, ofi)
+
+        # ── Display only (Merton, vol, console, dashboard), throttled ──
+        if t_now - getattr(self, "_display_ts", 0.0) >= self.DISPLAY_EVERY_SEC:
+            self._display_ts = t_now
+            self._display_update(t_now, spot, active_strike, tau_sec, ofi)
+
+    DISPLAY_EVERY_SEC = 0.25
+
+    def _route_last_minute(self, t_now: float, spot: float, active_strike: float, tau_sec: float, ofi: float) -> None:
+        context = MarketContext(timestamp=t_now, spot_price=spot, strike_price=active_strike, tau_seconds=tau_sec,
+                                volatility=getattr(self, "_vol", 0.0), ofi=ofi,
+                                bids_l2=self.shadow_book.get_sorted_bids(), asks_l2=self.shadow_book.get_sorted_asks())
         p_signal = last_minute_probability(self.spot_feed.ticks, active_strike, t_now,
                                            self.market_manager.current_expiry)
-        # One order in flight at a time, as in the backtest runner
-        instructions = [] if self.paper_queue.busy else self.engine.evaluate_and_route(context, p_hat=p_signal)
-
-        # Format diagnostic decision for the dashboard
+        instructions = self.engine.evaluate_and_route(context, p_hat=p_signal)
         router = self.engine.execution_router
-        decision = {
+        self.latest_decision_ref[0] = {
             "side": instructions[0].side if instructions else "WAIT",
             "size": instructions[0].qty if instructions else 0.0,
             "vwap": instructions[0].price if instructions else 0.0,
@@ -663,22 +568,13 @@ class LiveOrchestrator:
                       else "outside the final minute",
             "regime": instructions[0].regime if instructions else None,
             "expected_slippage_bps": 0.0,
-            "ev": 0.0
+            "ev": 0.0,
         }
-        self.latest_decision_ref[0] = decision
-        
+        context_state = {"timestamp": t_now, "strike_price": active_strike}
         for instr in instructions:
-            if instr.action == "NEW":
-                self.hft_metrics["total_orders_sent"] += 1
-            elif instr.action == "CANCEL":
-                self.hft_metrics["total_orders_cancelled"] += 1
-            elif instr.action == "REPLACE":
-                self.hft_metrics["total_orders_sent"] += 1
-                self.hft_metrics["total_orders_cancelled"] += 1
-                
-            def on_done(instr, res, lat, t_sig=t_now, spot=spot, k=active_strike, p=p_signal, p_yes=p_yes):
+            def on_done(instr, res, lat, t_sig=t_now, spot=spot, k=active_strike, p=p_signal):
                 # Every signal is logged, filled or not: the out-of-sample check needs both.
-                p_mkt_exec = self._get_market_implied_price(p_yes)
+                p_mkt_exec = self._get_market_implied_price(getattr(self, "_smoothed_p_yes", None))
                 self.recorder.record_signal(
                     timestamp=t_sig,
                     spot_price=spot,
@@ -692,39 +588,46 @@ class LiveOrchestrator:
                     self.total_trades += 1
                     self.log_message("info", f"[LASTMIN] p={p:.3f} Executed {instr.side} after {lat * 1000:.0f} ms | "
                                              f"Size: {res['qty']:.2f} | Price: {res['price']:.4f}")
-                    self.hft_metrics["total_taker_edge"] += abs(p_yes - res["price"] if p_yes is not None else 0.0)
-                    self.hft_metrics["total_taker_trades"] += 1
-                    self.hft_metrics["pending_mtm_trades"].append({
-                        "timestamp": time.time(),
-                        "side": res["side"],
-                        "exec_price": res["price"],
-                        "mtm_1s": None,
-                        "mtm_5s": None,
-                        "mtm_15s": None
-                    })
 
             self.paper_queue.submit(instr, context_state, t_now, self.market_manager.current_expiry, on_done)
 
-        # Get Implied Market price and Edge — use REAL market book (q_real), never depleted
-        p_mkt = self._get_market_implied_price(p_yes)
-        edge = p_yes - p_mkt if p_yes is not None and p_mkt is not None else None
-        
-        # Throttled console logger for pure console mode
+    def _display_update(self, t_now: float, spot: float, active_strike: float, tau_sec: float, ofi: float) -> None:
+        """Merton pricing, vol, console line and dashboard state. Display only: nothing here trades."""
+        self.strategy.vol_calibrator.add_tick(spot, t_now)
+        vol = self._vol = self.strategy.vol_calibrator.calculate_volatility(self.config.merton.DEFAULT_SIGMA)
+        bids_l2, asks_l2 = self.shadow_book.get_sorted_bids(), self.shadow_book.get_sorted_asks()
+        # Price the contract that actually settles: the oracle TWAP of the final minute.
+        realized = None
+        if tau_sec < 60.0 and self.market_manager.current_expiry:
+            realized = oracle_twap(self.spot_feed.ticks, self.market_manager.current_expiry - 60.0, t_now)
+        k_eff, tau_eff = contract_terms(active_strike, spot, tau_sec, realized)
+        p_yes_raw = self.strategy.get_probability(MarketContext(
+            timestamp=t_now, spot_price=spot, strike_price=k_eff, tau_seconds=tau_eff,
+            volatility=vol, ofi=ofi, bids_l2=bids_l2, asks_l2=asks_l2))
+        # Time-based EMA, half-life compressed near expiry so it does not lag a market going to 0/1
+        if p_yes_raw is not None:
+            if getattr(self, "_smoothed_p_yes", None) is None:
+                self._smoothed_p_yes = p_yes_raw
+            else:
+                halflife = min(self.config.merton.EMA_HALFLIFE_SEC, max(0.1, tau_sec / 10.0))
+                alpha = 1.0 - math.exp(-(t_now - self._smoothed_p_yes_ts) / halflife)
+                self._smoothed_p_yes = alpha * p_yes_raw + (1.0 - alpha) * self._smoothed_p_yes
+            self._smoothed_p_yes_ts = t_now
+        p_yes = getattr(self, "_smoothed_p_yes", None)
+        lm = self.engine.execution_router
+        if not (lm.tau_min <= tau_sec <= lm.tau_max):
+            self.latest_decision_ref[0] = {"side": "WAIT", "size": 0.0, "vwap": 0.0, "regime": None,
+                                           "expected_slippage_bps": 0.0, "ev": 0.0, "reason": "outside the final minute"}
         if t_now - getattr(self, "_last_console_log_time", 0.0) >= 2.0:
             self._last_console_log_time = t_now
-            p_yes_str = f"{p_yes * 100:.2f}%" if p_yes is not None else "—"
-            p_mkt_str = f"{p_mkt * 100:.2f}%" if p_mkt is not None else "—"
-            edge_str = f"{edge * 100:+.2f}%" if edge is not None else "—"
-            msg = (
-                f"[TICK] Spot: ${spot:,.2f} | Strike: ${active_strike or 0.0:,.2f} | "
-                f"YES: {p_yes_str} | Market YES: {p_mkt_str} | Edge: {edge_str} | OFI: {ofi:+.1f}"
-            )
-            self.log_message("info", msg)
-            
-        # Update Web Server state payload (non-blocking)
+            p_mkt = self._get_market_implied_price(p_yes)
+            edge = p_yes - p_mkt if p_yes is not None and p_mkt is not None else None
+            logger.info(f"[TICK] Spot: ${spot:,.2f} | Strike: ${active_strike:,.2f} | "
+                        f"YES: {f'{p_yes * 100:.2f}%' if p_yes is not None else '—'} | "
+                        f"Market YES: {f'{p_mkt * 100:.2f}%' if p_mkt is not None else '—'} | "
+                        f"Edge: {f'{edge * 100:+.2f}%' if edge is not None else '—'} | OFI: {ofi:+.1f}")
         if self.web_server:
-            self._update_web_state(decision, spot, active_strike, ofi, vol, tau_sec, p_yes)
-            
+            self._update_web_state(self.latest_decision_ref[0], spot, active_strike, ofi, vol, tau_sec, p_yes)
 
 
     async def _market_discovery_loop(self) -> None:

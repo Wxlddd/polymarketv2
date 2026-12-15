@@ -33,7 +33,7 @@ class CountingRecorder:
 
     def record_tick(self, timestamp, spot_price, ofi, volatility, bids_l2, asks_l2,
                     top_bid=None, top_ask=None, is_snapshot=False,
-                    oracle_price=None, ext_price=None):
+                    oracle_price=None, ext_price=None, exchange_ts=None):
         self.ticks.append({"spot": spot_price, "top_bid": top_bid, "top_ask": top_ask,
                            "is_snapshot": is_snapshot, "vol": volatility,
                            "oracle": oracle_price, "ext": ext_price})

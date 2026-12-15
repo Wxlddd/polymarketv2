@@ -17,6 +17,9 @@ fi
 # the 5m bot logs this once per cycle when the oracle works
 journalctl -u polymarket-5m --since -12min --no-pager -o cat | grep -q 'Strike = oracle TWAP' ||
   p+=("5m: nessuno strike dall'oracolo negli ultimi 12 minuti")
+# [BookLag] is logged at most once a minute while the book is > 2 s behind the exchange
+lagged=$(journalctl -u polymarket-5m --since -12min --no-pager -o cat | grep -c '\[BookLag\]')
+[ "$lagged" -ge 8 ] && p+=("5m: book in ritardo sull'exchange da almeno 8 degli ultimi 12 minuti (non tradiamo)")
 
 now=$(printf '%s\n' "${p[@]}")
 now=${now:-ok}

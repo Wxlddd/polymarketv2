@@ -134,7 +134,7 @@ class LiveDataVerifier:
         print("\n=== Live Data verification complete ===")
         return True
 
-    def _clob_callback(self, bids: List[Tuple[float, float]], asks: List[Tuple[float, float]], is_snapshot: bool) -> None:
+    def _clob_callback(self, bids: List[Tuple[float, float]], asks: List[Tuple[float, float]], is_snapshot: bool, exch_ts=None) -> None:
         if self.spot_feed.price is None or self.strike_manager is None or self.stop_event.is_set():
             return
             

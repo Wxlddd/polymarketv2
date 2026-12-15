@@ -96,6 +96,10 @@ class ArbitrageConfig:
     PAPER_LATENCY_MEDIAN_MS: float = field(default_factory=lambda: float(os.getenv("PAPER_LATENCY_MEDIAN_MS", "300")))
     PAPER_LATENCY_SIGMA: float = field(default_factory=lambda: float(os.getenv("PAPER_LATENCY_SIGMA", "0.6")))
     PAPER_LATENCY_MAX_MS: float = field(default_factory=lambda: float(os.getenv("PAPER_LATENCY_MAX_MS", "3000")))
+    # No signal is routed while the book we hold is older than this (local time - exchange
+    # timestamp of the last book event). A backlogged feed (book 4-30 s late) once made a
+    # fresh oracle look 25 points away from a market that had already moved.
+    BOOK_MAX_LAG_SEC: float = field(default_factory=lambda: float(os.getenv("BOOK_MAX_LAG_SEC", "1.0")))
 
 @dataclass(frozen=True)
 class LastMinuteConfig:

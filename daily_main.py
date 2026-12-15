@@ -150,9 +150,10 @@ class DailyOrchestrator:
             return 1.0
         return self.model.p_up(spot, k_eff, max(tau_eff, 1.0) / 60.0)
 
-    async def _on_book(self, bids, asks, is_snapshot: bool) -> None:
+    async def _on_book(self, bids, asks, is_snapshot: bool, exch_ts=None) -> None:
         ev, now = self.event, time.time()
-        self._book_ts, self._book_n = now, getattr(self, "_book_n", 0) + 1
+        # the book's own age (exchange time), so a backlogged feed shows as stale and does not trade
+        self._book_ts, self._book_n = exch_ts or now, getattr(self, "_book_n", 0) + 1
         spot = self._spot()
         if ev is None or now >= ev["end"] or spot is None:
             return
@@ -174,6 +175,9 @@ class DailyOrchestrator:
         self.last_decision = {"side": "WAIT", "size": 0.0, "vwap": 0.0,
                               "reason": f"p={p:.3f} needs |p - touch| > {self.d.EDGE:.2f}" if p is not None else "waiting for model"}
         if self.queue.busy:                          # one order in flight at a time
+            return
+        if exch_ts is None or now - exch_ts > self.config.arbitrage.BOOK_MAX_LAG_SEC:
+            self.last_decision["reason"] = "book stale"
             return
         for instr in self.router.evaluate(p, ctx):
             self.last_decision = {"side": instr.side, "size": instr.qty, "vwap": instr.price,
