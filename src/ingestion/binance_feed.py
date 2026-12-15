@@ -107,14 +107,12 @@ class BinanceSpotFeed:
         self._ticks.append((now, self._price))
 
     def price_at(self, timestamp: float) -> Optional[float]:
-        """Last Binance mid at or before `timestamp`."""
-        best = None
-        for ts, px in self._ticks:
+        """Last Binance mid at or before `timestamp`. Scans from the newest tick: callers ask
+        for the last oracle print, ~1 s back, not for the start of a 20000-tick history."""
+        for ts, px in reversed(self._ticks):
             if ts <= timestamp:
-                best = px
-            else:
-                break
-        return best
+                return px
+        return None
 
     def nowcast(self, oracle_price: float, oracle_timestamp: float) -> float:
         """The oracle price carried forward by the Binance move since that print.
@@ -125,7 +123,9 @@ class BinanceSpotFeed:
         """
         if not self.is_fresh or oracle_price is None or oracle_price <= 0.0:
             return oracle_price
-        ref = self.price_at(oracle_timestamp)
+        if oracle_timestamp != getattr(self, "_ref_ts", None):   # called per book event, the print moves 1/s
+            self._ref_ts, self._ref = oracle_timestamp, self.price_at(oracle_timestamp)
+        ref = self._ref
         if ref is None or ref <= 0.0:
             return oracle_price
         return oracle_price * (self._price / ref)
