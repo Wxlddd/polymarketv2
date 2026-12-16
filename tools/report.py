@@ -22,6 +22,10 @@ from collections import defaultdict
 LOG_DIR = os.getenv("LOG_DIR", "logs")
 CAPITAL = float(os.getenv("INITIAL_CAPITAL", "10000"))
 DAY = 86400
+# Results before these times are left out. 5m ("merton"): until the 2026-12-15 14:25 UTC deploy
+# the book was read 4-30 s late, so its paper fills were not real (see CLAUDE.md invariants).
+VALID_SINCE = {"merton": 1797344705.0}
+EDGES = (0.0, 0.1, 0.25, 0.3, 0.4, 1.01)     # buckets of |p - touch| at the signal
 
 
 def load(log_dir=LOG_DIR):
@@ -35,8 +39,49 @@ def load(log_dir=LOG_DIR):
             runs[(strategy, path.split(os.sep)[-2])] += rows
     out = defaultdict(list)
     for (strategy, _), rows in runs.items():
-        out[strategy].append(sorted(rows, key=lambda r: float(r["timestamp"])))
+        rows = sorted(rows, key=lambda r: float(r["timestamp"]))
+        if float(rows[0]["timestamp"]) >= VALID_SINCE.get(strategy, 0.0):   # whole runs only: PnL is capital-based
+            out[strategy].append(rows)
     return out
+
+
+def by_edge(log_dir=LOG_DIR):
+    """{strategy: [(lo, hi, fills, mean p of the side bought, win rate, net c/contract)]} for the
+    fills actually made. Fills pair with their signals in order (one order in flight at a time);
+    the outcome is the probes' payoff. Says whether bigger edges pay more and whether p is calibrated."""
+    acc = defaultdict(lambda: defaultdict(lambda: [0, 0.0, 0.0, 0.0]))
+    for sig_path in glob.glob(os.path.join(log_dir, "*", "*", "*", "signals.csv")):
+        run = os.path.dirname(sig_path)
+        strategy = run.split(os.sep)[-2]
+        since = VALID_SINCE.get(strategy, 0.0)
+        read = lambda name: list(csv.DictReader(open(os.path.join(run, name), newline="", encoding="utf-8"))) \
+            if os.path.exists(os.path.join(run, name)) else []
+        sigs = [r for r in read("signals.csv") if r["status"] in ("LASTMIN_BUY_YES", "LASTMIN_BUY_NO")]
+        buys = [r for r in read("trades.csv") if r["side"].startswith("BUY")]
+        probes = {}
+        for r in read("probes.csv"):
+            probes.setdefault(r["signal_ts"], r)
+            if float(r["fill_qty"]) > 0 and float(probes[r["signal_ts"]]["fill_qty"]) <= 0:
+                probes[r["signal_ts"]] = r
+        for s, b in zip(sigs, buys):
+            pr = probes.get(s["timestamp"])
+            side = s["status"][len("LASTMIN_"):]
+            if pr is None or b["side"] != side or float(s["timestamp"]) < since:
+                continue
+            yes = side == "BUY_YES"
+            p = float(s["model_prob"]) if yes else 1.0 - float(s["model_prob"])
+            touch = float(pr["limit"]) if yes else 1.0 - float(pr["limit"])
+            px = float(b["vwap"])
+            pv = float(pr["vwap"])
+            rate = float(pr["fee"]) / (pv * (1 - pv)) if 0 < pv < 1 and float(pr["fee"]) > 0 else 0.05
+            k = next(i for i in range(len(EDGES) - 1) if round(p - touch, 9) < EDGES[i + 1])
+            a = acc[strategy][k]
+            a[0] += 1
+            a[1] += p
+            a[2] += float(pr["payoff"])
+            a[3] += 100 * (float(pr["payoff"]) - px - rate * px * (1 - px))
+    return {s: [(EDGES[k], EDGES[k + 1], a[0], a[1] / a[0], a[2] / a[0], a[3] / a[0])
+                for k, a in sorted(ks.items())] for s, ks in acc.items()}
 
 
 def summarise(runs, now):
@@ -77,6 +122,8 @@ def latency(log_dir=LOG_DIR):
         strategy = path.split(os.sep)[-3]
         with open(path, newline="", encoding="utf-8") as f:
             for r in csv.DictReader(f):
+                if float(r.get("signal_ts") or 0.0) < VALID_SINCE.get(strategy, 0.0):
+                    continue
                 a = acc[strategy][int(r["delay_ms"])]
                 q = float(r["fill_qty"])
                 a[0] += q * (float(r["payoff"]) - float(r["vwap"]) - float(r["fee"]))
@@ -92,6 +139,7 @@ def text(now=None):
     lines = [f"📊 polymarketv2 · {time.strftime('%d %b %H:%M UTC', time.gmtime(now))}"]
     data = load()
     lat = latency()
+    edge = by_edge()
     if not data:
         return lines[0] + "\nNessun trade registrato." + health()
     for strategy in sorted(data):
@@ -104,6 +152,9 @@ def text(now=None):
             cells = [f"{d}ms {c:+.1f}c ({k}/{n})" if c is not None else f"{d}ms — (0/{n})"
                      for d, (c, k, n) in lat[strategy].items()]
             lines.append("latenza: " + " · ".join(cells))
+        for lo, hi, n, p, win, c in edge.get(strategy, []):
+            band = f"≥{lo:.2f}" if hi > 1 else f"{lo:.2f}–{hi:.2f}"
+            lines.append(f"vantaggio {band}: {n} fill · p {p:.2f} vs vinti {win:.2f} · {c:+.1f}c")
     return "\n".join(lines) + health()
 
 
@@ -149,6 +200,20 @@ if __name__ == "__main__":
             w.writerow([1000, 0, 0.0, 0.0, 1.0])       # nothing left at the limit
         lt = latency(d)["daily_fhs"]
         assert abs(lt[0][0] - (-1.0)) < 1e-9 and lt[0][1:] == (2, 2) and lt[1000] == (None, 0, 1), lt
+        run2 = os.path.join(d, "2026-12-12", "daily_brownian", "live_2")
+        os.makedirs(run2)
+        for name, rows in {
+            "signals.csv": [["timestamp", "model_prob", "status"],
+                            ["5.0", 0.30, "LASTMIN_BUY_NO"],                     # p(NO) 0.70 vs touch 0.40: edge 0.30
+                            ["6.0", 0.30, "LASTMIN_BUY_NO_IOC_FILL_TOO_SMALL"]],  # not filled: ignored
+            "trades.csv": [["timestamp", "side", "vwap", "capital"], [5.3, "BUY_NO", 0.40, 9960]],
+            "probes.csv": [["signal_ts", "delay_ms", "limit", "fill_qty", "vwap", "fee", "payoff"],
+                           ["5.0", 0, 0.60, 100, 0.40, 0.012, 1.0]],            # fee rate 0.05, NO won
+        }.items():
+            with open(os.path.join(run2, name), "w", newline="") as f:
+                csv.writer(f).writerows(rows)
+        (lo, hi, n, p, win, c), = by_edge(d)["daily_brownian"]
+        assert (lo, hi, n, round(p, 2), win, round(c, 1)) == (0.3, 0.4, 1, 0.7, 1.0, 58.8), (lo, hi, n, p, win, c)
         print("report ok")
         sys.exit(0)
     msg = text()
