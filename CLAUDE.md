@@ -39,7 +39,7 @@ ChainlinkSpotFeed (WS)      ClobOrderBookFeed (WS, YES token only)
      ShadowOrderBook.update_book()          -> OFI, V_hist/V_cons reconcile
      PaperOrderQueue.step(now)              -> orders whose sampled latency elapsed meet THIS book (awaited)
      DataRecorder.record_tick               -> incl. exchange_ts (lag = timestamp - exchange_ts)
-     only inside [TAU_MIN, TAU_MAX] and when lag <= BOOK_MAX_LAG_SEC:
+     only inside [TAU_MIN, TAU_MAX], when lag <= BOOK_MAX_LAG_SEC, at most every ROUTE_EVERY_SEC (0.05 s, runner too):
        twap.last_minute_probability()       -> p_signal, oracle ticks only
        ExecutionEngine.evaluate_and_route(context, p_hat=p_signal) -> 0 or 1 IOC instruction (none while one is in flight)
        PaperOrderQueue.submit()             -> due at now + lognormal latency; probed at 0/250/1000/2000 ms

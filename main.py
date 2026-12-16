@@ -536,7 +536,10 @@ class LiveOrchestrator:
 
         # ── Last-minute rule: priced off the oracle alone, exactly as backtested ──
         lm = self.engine.execution_router
-        if lm.tau_min <= tau_sec <= lm.tau_max and not self.paper_queue.busy:
+        # At most ROUTE_EVERY_SEC: per event (2000-3000/s in the final minute) it pinned the CPU
+        if (lm.tau_min <= tau_sec <= lm.tau_max and not self.paper_queue.busy
+                and t_now - getattr(self, "_route_ts", 0.0) >= self.ROUTE_EVERY_SEC):
+            self._route_ts = t_now
             if lag is None or lag > self.config.arbitrage.BOOK_MAX_LAG_SEC:
                 self.latest_decision_ref[0] = {"side": "WAIT", "size": 0.0, "vwap": 0.0, "regime": None,
                                                "expected_slippage_bps": 0.0, "ev": 0.0,
@@ -550,6 +553,7 @@ class LiveOrchestrator:
             self._display_update(t_now, spot, active_strike, tau_sec, ofi)
 
     DISPLAY_EVERY_SEC = 0.25
+    ROUTE_EVERY_SEC = 0.05     # mirrored in src/backtest/runner.py
 
     def _route_last_minute(self, t_now: float, spot: float, active_strike: float, tau_sec: float, ofi: float) -> None:
         context = MarketContext(timestamp=t_now, spot_price=spot, strike_price=active_strike, tau_seconds=tau_sec,

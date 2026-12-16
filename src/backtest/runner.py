@@ -16,6 +16,8 @@ from src.execution.engine import ExecutionEngine
 from src.logging.recorder import DataRecorder
 from src.core.twap import strike_price as twap_strike, settlement_price as twap_settlement, last_minute_probability, TWAP_SINCE
 
+ROUTE_EVERY_SEC = 0.05   # = LiveOrchestrator.ROUTE_EVERY_SEC
+
 logger = logging.getLogger("BacktestRunner")
 
 class BacktestRunner:
@@ -212,6 +214,7 @@ class BacktestRunner:
         capital_history = []
         trade_count = 0
         pending_orders = []
+        last_route_t = 0.0
         
         # Simulation Loop (Chronological ticks stream)
         for i in range(total_ticks):
@@ -272,7 +275,9 @@ class BacktestRunner:
             #    TWAP contracts have a final minute to price.
             active_strike = strike_manager.get_strike(t, spot)
             tau_sec = max(0.0, current_expiry - t)
-            if active_strike is not None and tau_sec < 60.0 and current_expiry > TWAP_SINCE and not pending_orders:
+            if (active_strike is not None and tau_sec < 60.0 and current_expiry > TWAP_SINCE and not pending_orders
+                    and t - last_route_t >= ROUTE_EVERY_SEC):   # as live: at most 20 Hz
+                last_route_t = t
                 p_signal = last_minute_probability(oracle_ticks, active_strike, t, current_expiry, oracle_times)
                 if p_signal is not None:
                     context = MarketContext(
