@@ -17,13 +17,14 @@ Since 2026-08-07 these markets resolve on Chainlink's 60-second TWAP:
 `src/core/twap.py` applies the right convention by date. After each settlement the bot polls Gamma and books a
 `SETTLE_ADJUST` row if the venue disagrees with its reconstruction.
 
-## Status (2026-12-13)
+## Status (2026-12-21)
 
 | Evidence | Result |
 |---|---|
 | In-sample backtest, September 5m (64 cycles, `scratch/lastmin_bt.py`) | t ≈ 2.7 on fills confirmed by real prints; the parameters were chosen here and then frozen |
 | Proxy backtest, Nov 30 – Dec 6 (1,699 cycles, Binance + basis as the oracle) | +16 c/contract at 250 ms latency, +9 c at 1 s, −1 c at 2 s |
-| Live paper on the Chainlink oracle, out of sample | running since 2026-12-12 |
+| Live paper on the Chainlink oracle, out of sample (book read on time since 2026-12-15 14:25 UTC) | about −3 c/contract at 250 ms over the first week: no edge |
+| Nowcast backtest on the bot's own week of recordings (`scratch/nowcast_bt.py`, pre-registered) | Chainlink only −0.9 c, Chainlink + Binance nowcast +11.1 c at 300 ms (t ≈ 2.6), ≈ +3–6 c at 1 s |
 
 The edge depends on how quickly the order reaches the book. The paper exchange therefore delays every order by a sampled
 latency, and also prices each signal at 0 / 250 / 1000 / 2000 ms (`probes.csv`); the daily report shows the net
@@ -105,6 +106,7 @@ logs/YYYY-MM-DD/<strategy>/live_<unix_ts>/
 
 ```bash
 uv run python scratch/lastmin_bt.py                    # the rule on every logs5m/ session, official outcomes
+uv run python scratch/nowcast_bt.py <outcomes.json> <log dirs>   # Chainlink vs Binance nowcast on the bot's recordings
 uv run python run_backtest.py --file <session>/ticks.parquet   # full replay through the live code path
 PYTHONPATH=. uv run python tests/verify_last_minute.py # router → paper queue → settlement
 PYTHONPATH=. uv run python tests/verify_settlement.py  # TWAP strike/settlement, venue reconciliation

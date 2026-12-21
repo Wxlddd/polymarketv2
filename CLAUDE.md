@@ -23,6 +23,8 @@ uv run python daily_main.py                      # paper trading on the daily TW
 uv run python scratch/daily_fetch.py && uv run python scratch/daily_bt.py   # daily-market model backtest
 uv run python scratch/lastmin_bt.py   # fast signal-level backtest of the rule on logs5m/ (official outcomes; the September
                                       # sessions are archived on Drive, polymarketv2_archive/logs5m_2026-09: copy back first)
+uv run python scratch/nowcast_bt.py <outcomes.json> <log dirs>   # same rule on the bot's own recordings, Chainlink vs Binance
+                                      # nowcast; outcomes from Gamma (unreachable from Italy: fetch on the VM). Results in its docstring
 uv run python tools/report.py         # the daily Telegram summary, printed (incl. c/contract per probe latency)
 ```
 
