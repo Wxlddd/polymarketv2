@@ -11,6 +11,8 @@ ExecStartPre=+/bin/sh /home/azureuser/polymarketv2/deploy/polyvpn_nft.sh
 WorkingDirectory=/home/azureuser/polymarketv2
 # WEB_SERVER_HOST (the VM Tailscale IP, so the dashboard is never on the public interface) is in .env
 Environment=WEB_SERVER_ENABLED=True WEB_SERVER_PORT=8080
+# The rule in force: wins over .env (load_dotenv does not override the environment)
+Environment=LASTMIN_EDGE=0.35 LASTMIN_NOWCAST=True
 ExecStart=/home/azureuser/polymarketv2/.venv/bin/python -u main.py --strategy merton
 Restart=always
 RestartSec=10

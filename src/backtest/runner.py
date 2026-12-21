@@ -1,5 +1,6 @@
 import logging
 import time
+from bisect import bisect_right
 import os
 import json
 import numpy as np
@@ -17,6 +18,8 @@ from src.logging.recorder import DataRecorder
 from src.core.twap import strike_price as twap_strike, settlement_price as twap_settlement, last_minute_probability, TWAP_SINCE
 
 ROUTE_EVERY_SEC = 0.05   # = LiveOrchestrator.ROUTE_EVERY_SEC
+# Recorded oracle times are receive times; live references Binance at the print's payload time, ~0.9 s earlier
+ORACLE_RECV_DELAY_SEC = 0.9
 
 logger = logging.getLogger("BacktestRunner")
 
@@ -209,6 +212,10 @@ class BacktestRunner:
         _o = _o.filter(pl.col(oracle_col) != pl.col(oracle_col).shift(1))
         oracle_times = _o["timestamp"].to_list()
         oracle_ticks = list(zip(oracle_times, _o[oracle_col].to_list()))
+        # External spot for the rule's nowcast (LASTMIN_NOWCAST), as main.py._route_last_minute
+        _x = df.select("timestamp", "ext_price").drop_nulls() if "ext_price" in df.columns else None
+        x_t = _x["timestamp"].to_list() if _x is not None and self.config.last_minute.NOWCAST else []
+        x_px = _x["ext_price"].to_list() if x_t else []
 
         total_ticks = len(df)
         capital_history = []
@@ -278,7 +285,16 @@ class BacktestRunner:
             if (active_strike is not None and tau_sec < 60.0 and current_expiry > TWAP_SINCE and not pending_orders
                     and t - last_route_t >= ROUTE_EVERY_SEC):   # as live: at most 20 Hz
                 last_route_t = t
-                p_signal = last_minute_probability(oracle_ticks, active_strike, t, current_expiry, oracle_times)
+                ticks, times = oracle_ticks, oracle_times
+                j = bisect_right(oracle_times, t) - 1
+                if x_t and j >= 0:
+                    a = bisect_right(x_t, oracle_times[j] - ORACLE_RECV_DELAY_SEC) - 1
+                    b = bisect_right(x_t, t) - 1
+                    if a >= 0 and t - x_t[b] <= self.config.binance.MAX_AGE_SEC and x_px[a] > 0:
+                        lo = bisect_right(oracle_times, current_expiry - 420.0)
+                        ticks = oracle_ticks[lo:j + 1] + [(t, oracle_ticks[j][1] * x_px[b] / x_px[a])]
+                        times = oracle_times[lo:j + 1] + [t]
+                p_signal = last_minute_probability(ticks, active_strike, t, current_expiry, times)
                 if p_signal is not None:
                     context = MarketContext(
                         timestamp=t, spot_price=spot, strike_price=active_strike, tau_seconds=tau_sec,

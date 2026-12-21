@@ -71,7 +71,7 @@ def main():
     from main import LiveOrchestrator
     from types import SimpleNamespace
     stub = SimpleNamespace(config=cfg, binance_feed=feed,
-                           spot_feed=SimpleNamespace(last_updated=t0 - 5.0))
+                           spot_feed=SimpleNamespace(last_updated=t0 - 4.0, ticks=[(t0 - 5.0, ORACLE)]))
     assert LiveOrchestrator._pricing_spot(stub, ORACLE) == ORACLE
     cfg.binance.__dict__["USE_FOR_PRICING"] = True
     assert LiveOrchestrator._pricing_spot(stub, ORACLE) != ORACLE

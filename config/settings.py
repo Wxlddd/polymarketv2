@@ -103,9 +103,13 @@ class ArbitrageConfig:
 
 @dataclass(frozen=True)
 class LastMinuteConfig:
-    """The last-minute taker (src/execution/engine.py). Values fixed from the September
-    backtest before any out-of-sample run: do not tune them on the data used to pick them."""
-    EDGE: float = field(default_factory=lambda: float(os.getenv("LASTMIN_EDGE", "0.25")))
+    """The last-minute taker (src/execution/engine.py). Since 2026-12-21: Binance nowcast of the
+    oracle and edge 0.35, the variant chosen after scratch/nowcast_bt.py (12-15..21). Before that
+    edge 0.25 on the oracle alone (September backtest). Judge out of sample, do not tune in place."""
+    EDGE: float = field(default_factory=lambda: float(os.getenv("LASTMIN_EDGE", "0.35")))
+    # Price on the oracle carried forward by the Binance move since its last print (the print's
+    # own time, not its receive time). False = the oracle alone.
+    NOWCAST: bool = field(default_factory=lambda: os.getenv("LASTMIN_NOWCAST", "True").lower() == "true")
     TAU_MIN_SEC: float = field(default_factory=lambda: float(os.getenv("LASTMIN_TAU_MIN_SEC", "5.0")))
     TAU_MAX_SEC: float = field(default_factory=lambda: float(os.getenv("LASTMIN_TAU_MAX_SEC", "58.0")))
     MAX_QTY: float = field(default_factory=lambda: float(os.getenv("LASTMIN_MAX_QTY", "100.0")))

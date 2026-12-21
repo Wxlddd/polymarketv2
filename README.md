@@ -25,6 +25,7 @@ Since 2026-08-07 these markets resolve on Chainlink's 60-second TWAP:
 | Proxy backtest, Nov 30 – Dec 6 (1,699 cycles, Binance + basis as the oracle) | +16 c/contract at 250 ms latency, +9 c at 1 s, −1 c at 2 s |
 | Live paper on the Chainlink oracle, out of sample (book read on time since 2026-12-15 14:25 UTC) | about −3 c/contract at 250 ms over the first week: no edge |
 | Nowcast backtest on the bot's own week of recordings (`scratch/nowcast_bt.py`, pre-registered) | Chainlink only −0.9 c, Chainlink + Binance nowcast +11.1 c at 300 ms (t ≈ 2.6), ≈ +3–6 c at 1 s |
+| Ten pre-registered variants, chosen on 12-15..18, tested on 12-19..21 | edge 0.35 the most stable (+23 c → +22 c, t ≈ 2.5 in the test half); in paper since 2026-12-21 15:00 UTC, the other nine re-run offline each week |
 
 The edge depends on how quickly the order reaches the book. The paper exchange therefore delays every order by a sampled
 latency, and also prices each signal at 0 / 250 / 1000 / 2000 ms (`probes.csv`); the daily report shows the net
@@ -53,10 +54,10 @@ The Chainlink price stream is on Polymarket's PolyBolt WebSocket, which requires
 Chainlink oracle (PolyBolt WS) ─┐
 CLOB L2 book, YES token (WS) ───┴─► ShadowOrderBook
                                          │
-   twap.last_minute_probability(oracle ticks, strike, t, expiry)   None outside the final minute
+   twap.last_minute_probability(oracle ticks + Binance nowcast, strike, t, expiry)   None outside the final minute
                                          │
-   LastMinuteRouter: 5 s ≤ τ ≤ 58 s and p − ask > 0.25 → IOC BUY_YES at the ask
-                                        bid − p > 0.25 → IOC BUY_NO against the bid
+   LastMinuteRouter: 5 s ≤ τ ≤ 58 s and p − ask > 0.35 → IOC BUY_YES at the ask
+                                        bid − p > 0.35 → IOC BUY_NO against the bid
                     ≤ 100 contracts, ≤ 3 entries per cycle, ≥ 1 s apart, held to settlement
                                          │
    PaperOrderQueue: the order meets the book after a lognormal latency (median 300 ms)
@@ -70,7 +71,8 @@ With a fraction `w` of the final-minute average already realised at `A`, Up need
 
 | Parameter | Default | Effect |
 |---|---|---|
-| `LASTMIN_EDGE` | `0.25` | Required gap between the probability and the touch (frozen). |
+| `LASTMIN_EDGE` | `0.35` | Required gap between the probability and the touch (0.25 until 2026-12-21). |
+| `LASTMIN_NOWCAST` | `True` | Price on the oracle carried forward by the Binance move since its last print. |
 | `LASTMIN_TAU_MIN_SEC` / `LASTMIN_TAU_MAX_SEC` | `5` / `58` | Entry window. |
 | `LASTMIN_MAX_QTY` / `LASTMIN_MAX_ENTRIES` | `100` / `3` | Size per entry, entries per cycle. |
 | `TAKER_FEE_MULTIPLIER` | `0.05` | Fee per contract = `rate·p(1−p)`: 0.05 on 5m/15m crypto, 0.01 on the daily. |

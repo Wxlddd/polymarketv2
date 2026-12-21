@@ -24,7 +24,9 @@ CAPITAL = float(os.getenv("INITIAL_CAPITAL", "10000"))
 DAY = 86400
 # Results before these times are left out. 5m ("merton"): until the 2026-12-15 14:25 UTC deploy
 # the book was read 4-30 s late, so its paper fills were not real (see CLAUDE.md invariants).
-VALID_SINCE = {"merton": 1797344705.0}
+# From 2026-12-21 15:00 UTC the rule is Binance nowcast + edge 0.35; the oracle-only edge-0.25 week
+# before it (no edge, about -3 c) is in scratch/nowcast_bt.py, so the clock restarts here.
+VALID_SINCE = {"merton": 1797865200.0}
 EDGES = (0.0, 0.1, 0.25, 0.3, 0.4, 1.01)     # buckets of |p - touch| at the signal
 
 

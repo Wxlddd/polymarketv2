@@ -42,7 +42,7 @@ ChainlinkSpotFeed (WS)      ClobOrderBookFeed (WS, YES token only)
      PaperOrderQueue.step(now)              -> orders whose sampled latency elapsed meet THIS book (awaited)
      DataRecorder.record_tick               -> incl. exchange_ts (lag = timestamp - exchange_ts)
      only inside [TAU_MIN, TAU_MAX], when lag <= BOOK_MAX_LAG_SEC, at most every ROUTE_EVERY_SEC (0.05 s, runner too):
-       twap.last_minute_probability()       -> p_signal, oracle ticks only
+       twap.last_minute_probability()       -> p_signal, oracle ticks + Binance nowcast tick (LASTMIN_NOWCAST)
        ExecutionEngine.evaluate_and_route(context, p_hat=p_signal) -> 0 or 1 IOC instruction (none while one is in flight)
        PaperOrderQueue.submit()             -> due at now + lognormal latency; probed at 0/250/1000/2000 ms
      every DISPLAY_EVERY_SEC (0.25 s): vol, MertonStrategy.get_probability + EMA, console, dashboard (display only)
@@ -75,7 +75,7 @@ ClobOrderBookFeed trade prints -> DataRecorder.record_print (recorded only)
 
 Market making was removed on 2026-09-21. On September 5m data (all under the TWAP rules) the passive side lost ~6 c/contract to expiry in the 0.10–0.90 band, and following the aggressor lost ~2 c after fee and latency. The one thing that backtested positive is: inside the final minute (`LASTMIN_TAU_MIN_SEC` ≤ tau ≤ `LASTMIN_TAU_MAX_SEC`), when `p_signal − best_ask > LASTMIN_EDGE` buy YES at the ask, when `best_bid − p_signal > LASTMIN_EDGE` buy NO against the bid; IOC for up to `LASTMIN_MAX_QTY`, at most `LASTMIN_MAX_ENTRIES` per cycle ≥ 1 s apart, held to settlement (no unwind, no resting orders). The parameters were fixed from a 64-cycle in-sample backtest (t ≈ 2.7 on print-confirmed fills) and are being judged out of sample; do not tune them on the data they were chosen from.
 
-`p_signal` is `twap.last_minute_probability` on the raw oracle ticks — the same function `scratch/lastmin_bt.py` backtests. Do not route on the Merton probability or on the Binance nowcast without re-running that backtest: the rule's evidence is for this model only.
+Since 2026-12-21 15:00 UTC (`VALID_SINCE` in `tools/report.py`) `p_signal` is `twap.last_minute_probability` on the oracle ticks plus one nowcast tick at now: last print × Binance now / Binance at the print's **payload** time (`spot_feed.ticks[-1][0]`); referenced at receive time the edge does not survive. Edge 0.35 (`deploy/polymarket-5m.service` sets it over `.env`). Chosen from the ten pre-registered variants in `scratch/nowcast_bt.py`; the others are re-run there on each new week, so the live bot runs one variant only. Before that: oracle only, edge 0.25, no edge out of sample. Do not route on the Merton probability, and re-run `nowcast_bt.py` before any other change: the evidence is for this model only.
 
 ## Daily market (`daily_main.py`)
 

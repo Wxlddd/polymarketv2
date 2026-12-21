@@ -255,7 +255,9 @@ class LiveOrchestrator:
             return oracle_spot
         if not self.config.binance.USE_FOR_PRICING:
             return oracle_spot
-        return self.binance_feed.nowcast(oracle_spot, self.spot_feed.last_updated)
+        ticks = self.spot_feed.ticks
+        # Referenced at the print's payload time, as the rule is (receive time is ~0.9 s late)
+        return self.binance_feed.nowcast(oracle_spot, ticks[-1][0] if ticks else self.spot_feed.last_updated)
 
     async def _restart_clob_feed(self) -> None:
         """Starts or restarts the CLOB WS feed, subscribing to the newly active token IDs."""
@@ -559,7 +561,14 @@ class LiveOrchestrator:
         context = MarketContext(timestamp=t_now, spot_price=spot, strike_price=active_strike, tau_seconds=tau_sec,
                                 volatility=getattr(self, "_vol", 0.0), ofi=ofi,
                                 bids_l2=self.shadow_book.get_sorted_bids(), asks_l2=self.shadow_book.get_sorted_asks())
-        p_signal = last_minute_probability(self.spot_feed.ticks, active_strike, t_now,
+        ticks = self.spot_feed.ticks
+        if self.config.last_minute.NOWCAST and self.binance_feed and ticks:
+            # Oracle carried forward by the Binance move since the print's own (payload) time:
+            # referenced at receive time, ~0.9 s later, the edge does not survive (nowcast_bt.py).
+            nc = self.binance_feed.nowcast(ticks[-1][1], ticks[-1][0])
+            if nc != ticks[-1][1]:
+                ticks = ticks + [(t_now, nc)]
+        p_signal = last_minute_probability(ticks, active_strike, t_now,
                                            self.market_manager.current_expiry)
         instructions = self.engine.evaluate_and_route(context, p_hat=p_signal)
         router = self.engine.execution_router
