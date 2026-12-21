@@ -11,6 +11,16 @@ Pre-registered (2026-12-21, before looking at any result):
     Nowcast "works" only if net > 0 with t > 2; otherwise it is a lead at most.
   - the chainlink arm must reproduce the live paper result (~ -7 c/contract) or the simulator is wrong.
 
+Variants (added 2026-12-21, after the result below, each with its reason in VARIANTS): chosen on
+period A (to 2026-12-19 00:00 UTC) by cycle t at 300 ms, tested on period B (after). Running ten
+variants on one week inflates the best one; B is the only number that counts.
+  300 ms, c/contract (t) in A -> B:  nowcast +13.6 (2.5) -> +9.0 (1.4)   nc_tau30 +32.2 (4.2) -> +11.1 (1.3, chosen)
+  nc_tau15 +24.5 -> +11.3 (1.7)   nc_edge35 +23.4 -> +21.7 (2.5)   nc_sig15 +12.7 -> +10.0 (1.7)
+  nc_edge15 +3.3 -> -4.4   nc_blend +5.8 -> +1.9   nc_1entry +16.1 -> +1.4
+  Reading: the chosen variant does not beat the plain nowcast in B. What holds in both periods is
+  "fewer, larger, earlier": a higher bar and no final seconds help, a lower bar hurts, i.e. the model
+  is still overconfident. B is ~50 cycles: judge all variants again on the next week.
+
 Simplifications: the oracle print time is not recorded, so it is the first receive time minus
 ORACLE_DELAY (0.9 s measured on the VM); fills take only the top level at fill time (conservative);
 no stochastic rejection. Outcomes and strikes are Gamma's official ones.
@@ -29,6 +39,7 @@ Result, 2026-12-15 14:25 -> 12-21 10:30 UTC (1684 cycles, 1064 with a clean fina
 """
 import glob, json, os, sys
 from bisect import bisect_right
+from statistics import NormalDist
 import numpy as np, polars as pl
 sys.path.insert(0, ".")
 from src.core.twap import last_minute_probability
@@ -38,6 +49,32 @@ ORACLE_DELAY = float(os.getenv("ORACLE_DELAY", "0.9"))   # sensitivity only, the
 BOOK_MAX_LAG, BIN_MAX_AGE = 1.0, 2.0
 EDGE, TMIN, TMAX, MAX_ENT, QMAX = 0.25, 5.0, 58.0, 3, 100.0
 FEE, GAS, MIN_USD, STEP = 0.05, 0.03, 1.0, 0.25
+ND = NormalDist()
+SPLIT = 1797638400.0        # 2026-12-19 00:00 UTC: period A before (choose), period B after (test)
+# Variants, fixed before running them (2026-12-21). Each has a reason that is not "it did well here":
+# (name, probability, edge, tau min, tau max, max entries, sigma multiplier, weight on the model vs book mid)
+VARIANTS = [
+    ("chainlink",    "chainlink",    .25,  5, 58, 3, 1.0, 1.0),  # live today
+    ("nowcast",      "nowcast",      .25,  5, 58, 3, 1.0, 1.0),  # the pre-registered nowcast arm
+    ("nowcast_recv", "nowcast_recv", .25,  5, 58, 3, 1.0, 1.0),  # nowcast as main.py computes it today
+    # Final 15 s: sigma*sqrt(tau/3) is a few dollars, so our own input errors (assumed oracle delay,
+    # strike/settlement rebuild: 11 of 252 cycles disagreed with Gamma, missing prints) swing p 0.1 <-> 0.9.
+    ("nc_tau15",     "nowcast",      .25, 15, 58, 3, 1.0, 1.0),
+    # The Binance lead is news about the part of the average still to come: worth most early in the minute.
+    ("nc_tau30",     "nowcast",      .25, 30, 58, 3, 1.0, 1.0),
+    # 0.25 was set for the overconfident oracle-only model; the fee is <= 1.25 c, so 0.15 is still ample.
+    ("nc_edge15",    "nowcast",      .15,  5, 58, 3, 1.0, 1.0),
+    # The opposite reading: the side we buy still wins far less than p says, so ask for more.
+    ("nc_edge35",    "nowcast",      .35,  5, 58, 3, 1.0, 1.0),
+    # Overconfident in every bucket: the 1 s std of a smoothed oracle misses jumps and the nowcast's own
+    # error, so widen the distribution, the direct fix for overconfidence.
+    ("nc_sig15",     "nowcast",      .25,  5, 58, 3, 1.5, 1.0),
+    # The book mid forecasts as well as the nowcast (Brier 0.072 vs 0.074): averaging two comparable
+    # forecasts with different errors beats both; the half-weight halves the gap, hence edge 0.10.
+    ("nc_blend",     "nowcast",      .10,  5, 58, 3, 1.0, 0.5),
+    # Re-entries bet the same outcome again after the market did not come our way: weak evidence we were wrong.
+    ("nc_1entry",    "nowcast",      .25,  5, 58, 1, 1.0, 1.0),
+]
 COLS = ["timestamp", "best_bid", "best_bid_qty", "best_ask", "best_ask_qty", "oracle_price", "ext_price", "exchange_ts"]
 
 
@@ -57,6 +94,17 @@ def load(dirs):
     o = pl.concat(o).sort("timestamp")
     o = o.filter(pl.col("oracle_price") != pl.col("oracle_price").shift(1).fill_null(-1))
     return o, pl.concat(x).sort("timestamp"), pl.concat(b).unique("timestamp", keep="last").sort("timestamp")
+
+
+def cycle_t(t):
+    pc = t.group_by("E").agg(pl.col("pnl").sum())["pnl"].to_numpy()
+    return pc.mean() / pc.std(ddof=1) * np.sqrt(len(pc)) if len(pc) > 1 else float("nan")
+
+
+def period(t):
+    if t.height < 2:
+        return f"{'-':>7} {'-':>5}"
+    return f"{100 * t['pnl'].sum() / t['q'].sum():+7.1f} {cycle_t(t):+5.2f}"
 
 
 def main():
@@ -96,7 +144,7 @@ def main():
             print(f"live signals re-priced: {len(d)}  |p_live - p_bt| median {np.median(err):.3f}  p90 {np.quantile(err, .9):.3f}  "
                   f"same side of the edge {np.mean((d[:, 1] > 0.5) == (d[:, 0] > 0.5)):.2f}")
 
-    arms = ("chainlink", "nowcast", "nowcast_recv")
+    arms = [v[0] for v in VARIANTS]
     lats = (0.0, 0.3, 1.0)
     trades = {(a, L): [] for a in arms for L in lats}
     calib, sig = [], []
@@ -130,17 +178,21 @@ def main():
                 continue
             calib.append((E, tau, p["chainlink"], p["nowcast"], (bb[i] + ba[i]) / 2, out))
             sig.append((t, p["chainlink"]))
-            for a in arms:
-                pa = p[a]
-                if pa is None:
+            mid = (bb[i] + ba[i]) / 2
+            for a, src, edge, tmin, tmax, max_ent, sig_k, w in VARIANTS:
+                pa = p[src]
+                if pa is None or not tmin <= tau <= tmax:
                     continue
-                side = "YES" if pa - ba[i] > EDGE else "NO" if bb[i] - pa > EDGE else None
+                if sig_k != 1.0:
+                    pa = ND.cdf(ND.inv_cdf(min(max(pa, 1e-12), 1 - 1e-12)) / sig_k)
+                pa = w * pa + (1 - w) * mid
+                side = "YES" if pa - ba[i] > edge else "NO" if bb[i] - pa > edge else None
                 if side is None:
                     continue
                 lim = ba[i] if side == "YES" else bb[i]
                 for L in lats:
                     st = state[(a, L)]
-                    if st[0] >= MAX_ENT or t - st[1] < 1.0 or t < st[2]:
+                    if st[0] >= max_ent or t - st[1] < 1.0 or t < st[2]:
                         continue
                     st[1], st[2] = t, t + L
                     k = book(t + L)
@@ -167,18 +219,25 @@ def main():
     pl.DataFrame([(a, L) + r for (a, L), tr in trades.items() for r in tr],
                  schema=["arm", "lat", "E", "tau", "side", "px", "q", "pay", "pnl", "p"], orient="row"
                  ).write_parquet(os.getenv("TRADES_OUT", "nowcast_bt_trades.parquet"))
-    print(f"\n{'arm':13} {'lat':>5} {'fills':>5} {'cyc':>4} {'px':>5} {'p':>5} {'won':>5} {'c/ct':>6} {'$':>8} {'t_cyc':>6} {'1st half':>9} {'2nd half':>9}")
+    print(f"\n{'arm':13} {'lat':>5} {'fills':>5} {'cyc':>4} {'px':>5} {'p':>5} {'won':>5} {'c/ct':>6} {'$':>8} {'t_cyc':>6}"
+          f" {'A c/ct':>7} {'A t':>5} {'B c/ct':>7} {'B t':>5}")
     for (a, L), tr in trades.items():
         if not tr:
             print(f"{a:13} {int(L*1000):5d} none"); continue
         t = pl.DataFrame(tr, schema=["E", "tau", "side", "px", "q", "pay", "pnl", "p"], orient="row")
         pc = t.group_by("E").agg(pl.col("pnl").sum())["pnl"].to_numpy()
         tc = pc.mean() / pc.std(ddof=1) * np.sqrt(len(pc)) if len(pc) > 1 else float("nan")
-        med = np.median(t["E"].to_numpy())
         c = 100 * t["pnl"].sum() / t["q"].sum()
         print(f"{a:13} {int(L*1000):5d} {t.height:5d} {len(pc):4d} {t['px'].mean():5.2f} {t['p'].mean():5.2f} {t['pay'].mean():5.2f} "
-              f"{c:+6.1f} {t['pnl'].sum():+8.0f} {tc:+6.2f} {t.filter(pl.col('E') <= med)['pnl'].sum():+9.0f} {t.filter(pl.col('E') > med)['pnl'].sum():+9.0f}")
+              f"{c:+6.1f} {t['pnl'].sum():+8.0f} {tc:+6.2f} {period(t.filter(pl.col('E') < SPLIT))} {period(t.filter(pl.col('E') >= SPLIT))}")
 
+    # Selection rule, fixed before the run: among the nowcast variants, the best cycle t in period A at
+    # 300 ms is the one to run in paper; period B is its test, against the plain nowcast arm.
+    cand = {a: pl.DataFrame(trades[(a, 0.3)], schema=["E", "tau", "side", "px", "q", "pay", "pnl", "p"], orient="row")
+            for a, src, *_ in VARIANTS if src == "nowcast" and trades[(a, 0.3)]}
+    best = max(cand, key=lambda a: cycle_t(cand[a].filter(pl.col("E") < SPLIT)))
+    print(f"\nchosen on period A: {best}  ->  period B (c/ct, t): {period(cand[best].filter(pl.col('E') >= SPLIT))}"
+          f"   plain nowcast in B: {period(cand['nowcast'].filter(pl.col('E') >= SPLIT))}")
 
 if __name__ == "__main__":
     main()
