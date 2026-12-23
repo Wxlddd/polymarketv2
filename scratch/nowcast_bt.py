@@ -21,6 +21,19 @@ variants on one week inflates the best one; B is the only number that counts.
   "fewer, larger, earlier": a higher bar and no final seconds help, a lower bar hurts, i.e. the model
   is still overconfident. B is ~50 cycles: judge all variants again on the next week.
 
+Without Chainlink (added 2026-12-23: PolyBolt has refused the feed without a key since 12-21 16:59 UTC).
+"basis" rebuilds the oracle from Binance alone: chainlink(s) ~ binance(s - BASIS_DELTA) * K / (Binance
+average over the strike minute, same shift), K being the published priceToBeat, itself a Chainlink
+average. The oracle trails by BASIS_DELTA, so at t its path is known up to t + BASIS_DELTA.
+  Fixed before any PnL: BASIS_DELTA = 3 s, the lowest settlement error on period A (rmse 1.5 $; same
+  outcome as Gamma in 99.5% of 1643 cycles, our Chainlink rebuild 99.6%). K came in time in ~98% of
+  cycles (median 102 s after the start). Primary arm: basis35 at 300 ms, against nc_edge35 on the
+  same cycles; it replaces Chainlink only if net > 0 with t > 2 and positive in both periods.
+  Result, 300 ms, c/contract (t), all / A / B:  basis35 +20.4 (2.6) / +28.7 (2.2) / +15.6 (1.6), 34 cycles;
+  nc_edge35 +22.5 (4.0) / +23.4 / +21.7, 67 cycles.  basis25 +14.6 (2.5).  basis35 at 1000 ms +12.6 (1.4).
+  Lag 2 / 4 s: basis35 +15.1 (2.4) / +14.7 (2.1).  Without its 5 best cycles basis35 keeps 447 of 1290 $.
+  Verdict: passes. Caveats: 34 cycles, the same week edge 0.35 was picked on, p 0.73 vs 0.51 won.
+
 Simplifications: the oracle print time is not recorded, so it is the first receive time minus
 ORACLE_DELAY (0.9 s measured on the VM); fills take only the top level at fill time (conservative);
 no stochastic rejection. Outcomes and strikes are Gamma's official ones.
@@ -46,6 +59,7 @@ from src.core.twap import last_minute_probability
 
 VALID_SINCE = 1797344705.0
 ORACLE_DELAY = float(os.getenv("ORACLE_DELAY", "0.9"))   # sensitivity only, the verdict is on 0.9
+BASIS_DELTA = float(os.getenv("BASIS_DELTA", "3.0"))     # sensitivity only, the verdict is on 3.0
 BOOK_MAX_LAG, BIN_MAX_AGE = 1.0, 2.0
 EDGE, TMIN, TMAX, MAX_ENT, QMAX = 0.25, 5.0, 58.0, 3, 100.0
 FEE, GAS, MIN_USD, STEP = 0.05, 0.03, 1.0, 0.25
@@ -74,6 +88,9 @@ VARIANTS = [
     ("nc_blend",     "nowcast",      .10,  5, 58, 3, 1.0, 0.5),
     # Re-entries bet the same outcome again after the market did not come our way: weak evidence we were wrong.
     ("nc_1entry",    "nowcast",      .25,  5, 58, 1, 1.0, 1.0),
+    # No Chainlink feed: Binance shifted and scaled to the published strike (see the docstring).
+    ("basis35",      "basis",        .35,  5, 58, 3, 1.0, 1.0),
+    ("basis25",      "basis",        .25,  5, 58, 3, 1.0, 1.0),
 ]
 COLS = ["timestamp", "best_bid", "best_bid_qty", "best_ask", "best_ask_qty", "oracle_price", "ext_price", "exchange_ts"]
 
@@ -81,6 +98,8 @@ COLS = ["timestamp", "best_bid", "best_bid_qty", "best_ask", "best_ask_qty", "or
 def load(dirs):
     """Three thin series, so a week of 1000-event/s recordings fits in memory: every oracle
     change, Binance at 20 Hz, and the book only around the final minute."""
+    if cache := os.getenv("CACHE"):       # the three series, saved from an earlier load
+        return tuple(pl.read_parquet(os.path.join(cache, f"c_{n}.parquet")) for n in "oxb")
     files = sorted({f for d in dirs for f in glob.glob(os.path.join(d, "**", "ticks*.parquet"), recursive=True) if "merton" in f})
     o, x, b = [], [], []
     for f in files:
@@ -155,6 +174,12 @@ def main():
         out, K = oc["out"], float(oc["k"])
         lo, hi = np.searchsorted(o_ts, E - 420), np.searchsorted(o_ts, E + 1)
         cts, cpx, crecv = o_ts[lo:hi].tolist(), o_px[lo:hi].tolist(), o_recv[lo:hi]
+        # Binance on a 0.5 s grid, shifted and scaled to the strike; None if it has a hole > 10 s
+        bs = np.arange(E - 420, E + 0.1, 0.5)
+        bi = np.searchsorted(x_t, bs - BASIS_DELTA, side="right") - 1
+        strike_min = (bs >= E - 360) & (bs < E - 300)
+        bpx = None if bi[0] < 0 or (bs - BASIS_DELTA - x_t[bi]).max() > 10 else x_px[bi] * K / x_px[bi][strike_min].mean()
+        bs = bs.tolist()
         state = {(a, L): [0, -9.0, -9.0] for a in arms for L in lats}   # entries, last entry t, busy until
         for tau in np.arange(TMAX, TMIN - 1e-9, -STEP):
             t = E - tau
@@ -174,9 +199,16 @@ def main():
                 else:
                     nc = ticks[-1][1] * b_now / b_ref
                     p[a] = last_minute_probability(ticks + [(t, nc)], K, t, E, times + [t])
+            p["basis"] = None
+            if bpx is not None and b_now is not None:
+                tk = t + BASIS_DELTA          # known up to here: nothing after Binance's price at t is used
+                m = bisect_right(bs, tk)
+                if tk < E:
+                    p["basis"] = last_minute_probability(
+                        list(zip(bs[:m], bpx[:m].tolist())) + [(tk, b_now * bpx[0] / x_px[bi[0]])], K, tk, E, bs[:m] + [tk])
             if p["chainlink"] is None:
                 continue
-            calib.append((E, tau, p["chainlink"], p["nowcast"], (bb[i] + ba[i]) / 2, out))
+            calib.append((E, tau, p["chainlink"], p["nowcast"], p["basis"], (bb[i] + ba[i]) / 2, out))
             sig.append((t, p["chainlink"]))
             mid = (bb[i] + ba[i]) / 2
             for a, src, edge, tmin, tmax, max_ent, sig_k, w in VARIANTS:
@@ -210,10 +242,10 @@ def main():
                     fee = FEE * px * (1 - px)
                     trades[(a, L)].append((E, tau, side, px, q, pay, q * (pay - px - fee) - GAS, pa if side == "YES" else 1 - pa))
 
-    cal = pl.DataFrame(calib, schema=["E", "tau", "p_cl", "p_nc", "mid", "out"], orient="row")
+    cal = pl.DataFrame(calib, schema=["E", "tau", "p_cl", "p_nc", "p_basis", "mid", "out"], orient="row", infer_schema_length=None)
     print(f"cycles evaluated {cal['E'].n_unique()}, evaluations {cal.height:,}")
     print("Brier, last minute (lower = better):", cal.select(
-        *[((pl.col(c) - pl.col("out")) ** 2).mean().round(4).alias(c) for c in ("p_cl", "p_nc", "mid")]).row(0, named=True))
+        *[((pl.col(c) - pl.col("out")) ** 2).mean().round(4).alias(c) for c in ("p_cl", "p_nc", "p_basis", "mid")]).row(0, named=True))
     pl.DataFrame(sig, schema=["t", "p"], orient="row").write_parquet(os.getenv("SIG_OUT", "nowcast_bt_signals.parquet"))
 
     pl.DataFrame([(a, L) + r for (a, L), tr in trades.items() for r in tr],

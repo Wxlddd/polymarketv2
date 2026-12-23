@@ -26,6 +26,7 @@ Since 2026-08-07 these markets resolve on Chainlink's 60-second TWAP:
 | Live paper on the Chainlink oracle, out of sample (book read on time since 2026-12-15 14:25 UTC) | about −3 c/contract at 250 ms over the first week: no edge |
 | Nowcast backtest on the bot's own week of recordings (`scratch/nowcast_bt.py`, pre-registered) | Chainlink only −0.9 c, Chainlink + Binance nowcast +11.1 c at 300 ms (t ≈ 2.6), ≈ +3–6 c at 1 s |
 | Ten pre-registered variants, chosen on 12-15..18, tested on 12-19..21 | edge 0.35 the most stable (+23 c → +22 c, t ≈ 2.5 in the test half); in paper since 2026-12-21 15:00 UTC, the other nine re-run offline each week |
+| Same week without Chainlink: Binance shifted 3 s and scaled to the published strike (the feed has needed a key since 2026-12-21 16:59 UTC, so the paper bot is not trading) | same outcome as the venue in 99.5% of cycles; edge 0.35 +20.4 c at 300 ms (t ≈ 2.6, only 34 cycles). Not live yet |
 
 The edge depends on how quickly the order reaches the book. The paper exchange therefore delays every order by a sampled
 latency, and also prices each signal at 0 / 250 / 1000 / 2000 ms (`probes.csv`); the daily report shows the net
