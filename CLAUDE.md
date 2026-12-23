@@ -83,7 +83,7 @@ Series `btc-up-or-down-daily`. Since 2026-11-18 the event is `btc-updown-1d-<sta
 
 ## Oracle feed (PolyBolt)
 
-Polymarket moved the RTDS price topics to PolyBolt (`wss://ws-live-v2.polymarket.com/ws`): every channel needs CLOB L2 credentials (`CLOB_API_KEY`, `CLOB_API_SECRET`, `CLOB_API_PASSPHRASE`, regenerate with `tools/clob_creds.py`). The docs also require a Chainlink Data Streams key for the Chainlink provider; as of 2026-12-12 it is not enforced, so `CHAINLINK_API_KEY` is sent only when set (one was requested). Measured from the VM: chainlink, pyth and binance each push 1 update/s; Chainlink arrives ~0.9 s after its own timestamp, Pyth ~0.14 s. Without credentials `main.py` cannot trade and `daily_main.py` falls back to the Binance mid and Gamma's outcome. `tests/verify_polybolt_parse.py` checks the message parsing.
+Polymarket moved the RTDS price topics to PolyBolt (`wss://ws-live-v2.polymarket.com/ws`): every channel needs CLOB L2 credentials (`CLOB_API_KEY`, `CLOB_API_SECRET`, `CLOB_API_PASSPHRASE`, regenerate with `tools/clob_creds.py`). The docs also require a Chainlink Data Streams key for the Chainlink provider; enforced since 2026-12-21 16:59 UTC (`chainlink_key_required`, status 4010): without `CHAINLINK_API_KEY` no Chainlink price arrives, the 5m bot does not trade and its recordings have a frozen `oracle_price` (unusable for `nowcast_bt.py`). Measured from the VM: chainlink, pyth and binance each push 1 update/s; Chainlink arrives ~0.9 s after its own timestamp, Pyth ~0.14 s. Without credentials `main.py` cannot trade and `daily_main.py` falls back to the Binance mid and Gamma's outcome. `tests/verify_polybolt_parse.py` checks the message parsing.
 
 ## Server (24/7 paper)
 
