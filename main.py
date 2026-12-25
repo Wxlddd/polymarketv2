@@ -10,6 +10,7 @@ from config.settings import SystemConfig
 from src.ingestion.market_manager import MarketManager
 from src.ingestion.live_feeds import ChainlinkSpotFeed, ClobOrderBookFeed
 from src.ingestion.binance_feed import BinanceSpotFeed
+from src.ingestion.basis_oracle import BasisOracleFeed
 from src.core.strike_manager import StrikeManager
 from src.core.market_context import MarketContext
 from src.strategies.factory import StrategyFactory
@@ -64,9 +65,10 @@ class LiveOrchestrator:
         
         # Initialize strategy & execution
         self.market_manager = MarketManager(config)
-        self.spot_feed = ChainlinkSpotFeed(config)
-        # External spot, used only to nowcast the oracle: the oracle still settles.
+        # External spot: nowcasts the oracle, or rebuilds it when there is no Chainlink key.
         self.binance_feed = BinanceSpotFeed(config) if config.binance.ENABLED else None
+        self.rebuilt = self.binance_feed is not None and not config.polymarket.CHAINLINK_API_KEY
+        self.spot_feed = BasisOracleFeed(self.binance_feed) if self.rebuilt else ChainlinkSpotFeed(config)
         self.shadow_book = ShadowOrderBook()
         self.strategy = StrategyFactory.get_strategy(config.STRATEGY_NAME, config)
         self.client = MockExecutionClient(config, self.recorder, self.shadow_book)
@@ -237,7 +239,7 @@ class LiveOrchestrator:
         top_b, top_a = self.shadow_book.get_market_top_of_book()
         self.recorder.record_tick(t_now, spot, ofi, getattr(self, "_vol", 0.0), bids, asks,
                                   top_bid=top_b, top_ask=top_a, is_snapshot=is_snapshot,
-                                  oracle_price=spot,
+                                  oracle_price=None if self.rebuilt else spot,
                                   ext_price=self.binance_feed.price if self.binance_feed else None,
                                   exchange_ts=exch_ts)
 
@@ -253,11 +255,16 @@ class LiveOrchestrator:
         """
         if oracle_spot is None or not self.binance_feed:
             return oracle_spot
-        if not self.config.binance.USE_FOR_PRICING:
-            return oracle_spot
+        if self.rebuilt or not self.config.binance.USE_FOR_PRICING:
+            return oracle_spot          # the rebuilt oracle is already at Binance's level now
         ticks = self.spot_feed.ticks
         # Referenced at the print's payload time, as the rule is (receive time is ~0.9 s late)
         return self.binance_feed.nowcast(oracle_spot, ticks[-1][0] if ticks else self.spot_feed.last_updated)
+
+    def _own_strike(self, cycle_start: float) -> Optional[float]:
+        """The strike rebuilt from our oracle ticks. Not from the rebuilt oracle: that one is
+        calibrated on the published strike, so it has none of its own."""
+        return None if self.rebuilt else twap_strike(self.spot_feed.ticks, cycle_start)
 
     async def _restart_clob_feed(self) -> None:
         """Starts or restarts the CLOB WS feed, subscribing to the newly active token IDs."""
@@ -505,7 +512,7 @@ class LiveOrchestrator:
             if self.market_manager.current_expiry is not None:
                 cycle_start_time = self.market_manager.current_expiry - self.market_manager.cycle_duration_sec
                 if t_now >= cycle_start_time:
-                    strike_price_val = twap_strike(self.spot_feed.ticks, cycle_start_time)
+                    strike_price_val = self._own_strike(cycle_start_time)
                     if strike_price_val is not None:
                         self.strike_manager.presumed_strike = strike_price_val
                         self.log_message(
@@ -532,7 +539,7 @@ class LiveOrchestrator:
         # Record tick: raw update (for replay) + reconciled top of book + snapshot flag
         self.recorder.record_tick(t_now, spot, ofi, getattr(self, "_vol", 0.0), bids, asks,
                                   top_bid=top_b, top_ask=top_a, is_snapshot=is_snapshot,
-                                  oracle_price=oracle_spot,
+                                  oracle_price=None if self.rebuilt else oracle_spot,
                                   ext_price=self.binance_feed.price if self.binance_feed else None,
                                   exchange_ts=exch_ts)
 
@@ -561,14 +568,14 @@ class LiveOrchestrator:
         context = MarketContext(timestamp=t_now, spot_price=spot, strike_price=active_strike, tau_seconds=tau_sec,
                                 volatility=getattr(self, "_vol", 0.0), ofi=ofi,
                                 bids_l2=self.shadow_book.get_sorted_bids(), asks_l2=self.shadow_book.get_sorted_asks())
-        ticks = self.spot_feed.ticks
-        if self.config.last_minute.NOWCAST and self.binance_feed and ticks:
+        ticks, t_known = self.spot_feed.signal(t_now) if self.rebuilt else (self.spot_feed.ticks, t_now)
+        if not self.rebuilt and self.config.last_minute.NOWCAST and self.binance_feed and ticks:
             # Oracle carried forward by the Binance move since the print's own (payload) time:
             # referenced at receive time, ~0.9 s later, the edge does not survive (nowcast_bt.py).
             nc = self.binance_feed.nowcast(ticks[-1][1], ticks[-1][0])
             if nc != ticks[-1][1]:
                 ticks = ticks + [(t_now, nc)]
-        p_signal = last_minute_probability(ticks, active_strike, t_now,
+        p_signal = last_minute_probability(ticks, active_strike, t_known,
                                            self.market_manager.current_expiry)
         instructions = self.engine.evaluate_and_route(context, p_hat=p_signal)
         router = self.engine.execution_router
@@ -578,7 +585,7 @@ class LiveOrchestrator:
             "vwap": instructions[0].price if instructions else 0.0,
             "reason": (f"p={p_signal:.3f} needs |p - touch| > {router.edge:.2f} | "
                        f"entries {router.entries}/{router.max_entries}") if p_signal is not None
-                      else "outside the final minute",
+                      else ("no calibrated oracle" if self.rebuilt else "outside the final minute"),
             "regime": instructions[0].regime if instructions else None,
             "expected_slippage_bps": 0.0,
             "ev": 0.0,
@@ -835,7 +842,7 @@ class LiveOrchestrator:
                     if self.strike_manager.presumed_strike is None or self.strike_manager.presumed_strike == 0.0:
                         if self.market_manager.current_expiry is not None:
                             cycle_start_time = self.market_manager.current_expiry - self.market_manager.cycle_duration_sec
-                            strike_price_val = (twap_strike(self.spot_feed.ticks, cycle_start_time)
+                            strike_price_val = (self._own_strike(cycle_start_time)
                                                 if t_now >= cycle_start_time else None)
                             if strike_price_val is not None:
                                 self.strike_manager.presumed_strike = strike_price_val
@@ -848,9 +855,21 @@ class LiveOrchestrator:
                                 # The oracle feed had an outage in the strike window, so the
                                 # average cannot be rebuilt: ask for the published one.
                                 self._last_ptb_poll = t_now
+                                sm = self.strike_manager      # a rollover during the await replaces it
                                 _, ptb = await self.market_manager.fetch_resolution(self.market_manager.current_slug)
-                                if ptb and (self.strike_manager.presumed_strike or 0.0) == 0.0:
-                                    self.strike_manager.presumed_strike = float(ptb)
+                                if not ptb or sm is not self.strike_manager or (sm.presumed_strike or 0.0) != 0.0:
+                                    pass
+                                elif self.rebuilt:
+                                    sm.presumed_strike = float(ptb)
+                                    basis = self.spot_feed.set_strike(float(ptb), cycle_start_time)
+                                    if basis is None:
+                                        self.log_message("warning", "[StrikeManager] Binance has a hole in the strike minute: "
+                                                                    "oracle not calibrated, this cycle is not traded.")
+                                    else:
+                                        self.log_message("info", f"[StrikeManager] Strike = published priceToBeat: ${float(ptb):,.2f} "
+                                                                 f"(oracle {1e4 * (basis - 1):+.2f} bp from Binance)")
+                                else:
+                                    sm.presumed_strike = float(ptb)
                                     self.log_message(
                                         "info",
                                         f"[StrikeManager] Oracle outage in the strike window: using the published priceToBeat ${float(ptb):,.2f}"

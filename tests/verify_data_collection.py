@@ -54,7 +54,7 @@ def make_waiting_orchestrator(recorder):
         strike_manager=None,
         _last_snapshot_ts=0.0,
         spot_feed=SimpleNamespace(price=81199.98, last_updated=0.0),
-        binance_feed=None,
+        binance_feed=None, rebuilt=False,
         shadow_book=ShadowOrderBook(),
         strategy=strategy,
         config=config,

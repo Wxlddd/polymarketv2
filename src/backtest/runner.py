@@ -11,6 +11,7 @@ from config.settings import SystemConfig
 from src.core.market_context import MarketContext
 from src.core.strike_manager import StrikeManager
 from src.ingestion.market_manager import MarketManager
+from src.ingestion.basis_oracle import DELTA, GRID_SEC, basis_from_strike, signal_ticks
 from src.execution.shadow_book import ShadowOrderBook
 from src.execution.clients import MockExecutionClient, sample_latency
 from src.execution.engine import ExecutionEngine
@@ -99,6 +100,8 @@ class BacktestRunner:
             return df
         if df["ext_price"].null_count() == len(df):
             return df
+        if "oracle_price" in df.columns and df["oracle_price"].null_count() == len(df):
+            return df           # recorded with the rebuilt oracle: spot_price is already Binance's level
 
         if "oracle_price" not in df.columns:
             df = df.with_columns(pl.col("spot_price").alias("oracle_price"))
@@ -217,6 +220,30 @@ class BacktestRunner:
         x_t = _x["timestamp"].to_list() if _x is not None and self.config.last_minute.NOWCAST else []
         x_px = _x["ext_price"].to_list() if x_t else []
 
+        # Recorded without the Chainlink feed (oracle_price null): rebuild the oracle as live does.
+        rebuilt = "oracle_price" in df.columns and "ext_price" in df.columns and len(df) > 0 \
+            and df["oracle_price"].null_count() == len(df)
+        ext_now = df["ext_price"].to_list() if rebuilt else None
+        raw, basis = [], None
+        if rebuilt:
+            _r = (df.select("timestamp", "ext_price", (pl.col("spot_price") / pl.col("ext_price")).alias("b"))
+                  .drop_nulls().sort("timestamp"))
+            _g = _r.group_by((pl.col("timestamp") / GRID_SEC).floor().alias("g"), maintain_order=True).last()
+            all_raw = list(zip(_g["timestamp"].to_list(), _g["ext_price"].to_list()))
+            all_t = [s for s, _ in all_raw]
+
+        def rebuild_cycle(expiry, cycle):
+            """(raw Binance, basis, strike, oracle ticks) of one cycle. The strike is not recorded, but
+            spot_price / ext_price is the live basis, which gives it back.
+            ponytail: in the ~3% of cycles whose strike came too late the basis is still the previous
+            cycle's, so the replay may trade where live did not; record the strike if that matters."""
+            r = all_raw[bisect_right(all_t, expiry - cycle - 120.0):bisect_right(all_t, expiry)]
+            b = _r.filter(pl.col("timestamp").is_between(expiry - 60.0, expiry))["b"].median()
+            unit = basis_from_strike(r, 1.0, expiry - cycle)      # 1 / Binance average over the strike minute
+            if b is None or unit is None or abs(b - 1.0) < 1e-9:  # 1 = never calibrated
+                return r, None, None, []
+            return r, b, b / unit, [(s + DELTA, p * b) for s, p in r]
+
         total_ticks = len(df)
         capital_history = []
         trade_count = 0
@@ -248,7 +275,11 @@ class BacktestRunner:
                 current_expiry = int(t) - (int(t) % cycle) + cycle
                 # Strike = oracle TWAP of the minute before the cycle starts (priceToBeat)
                 # None when the oracle had an outage in the strike window: that cycle is not traded.
-                cycle_strike = twap_strike(oracle_ticks, current_expiry - cycle, oracle_times)
+                if rebuilt:
+                    raw, basis, cycle_strike, oracle_ticks = rebuild_cycle(current_expiry, cycle)
+                    oracle_times = [s for s, _ in oracle_ticks]
+                else:
+                    cycle_strike = twap_strike(oracle_ticks, current_expiry - cycle, oracle_times)
                 strike_manager = StrikeManager(presumed_strike=cycle_strike, expiration_timestamp=current_expiry)
                 strike_manager.get_strike(t, spot)
                 logger.info(f"[BacktestRunner] Rollover to cycle expiration: {current_expiry} | Strike K: {cycle_strike}")
@@ -285,16 +316,19 @@ class BacktestRunner:
             if (active_strike is not None and tau_sec < 60.0 and current_expiry > TWAP_SINCE and not pending_orders
                     and t - last_route_t >= ROUTE_EVERY_SEC):   # as live: at most 20 Hz
                 last_route_t = t
-                ticks, times = oracle_ticks, oracle_times
+                ticks, times, t_known = oracle_ticks, oracle_times, t
+                if rebuilt:
+                    ticks, t_known = signal_ticks(raw, basis, t, ext_now[i]) if ext_now[i] else ([], t)
+                    times = [s for s, _ in ticks]
                 j = bisect_right(oracle_times, t) - 1
-                if x_t and j >= 0:
+                if x_t and j >= 0 and not rebuilt:
                     a = bisect_right(x_t, oracle_times[j] - ORACLE_RECV_DELAY_SEC) - 1
                     b = bisect_right(x_t, t) - 1
                     if a >= 0 and t - x_t[b] <= self.config.binance.MAX_AGE_SEC and x_px[a] > 0:
                         lo = bisect_right(oracle_times, current_expiry - 420.0)
                         ticks = oracle_ticks[lo:j + 1] + [(t, oracle_ticks[j][1] * x_px[b] / x_px[a])]
                         times = oracle_times[lo:j + 1] + [t]
-                p_signal = last_minute_probability(ticks, active_strike, t, current_expiry, times)
+                p_signal = last_minute_probability(ticks, active_strike, t_known, current_expiry, times)
                 if p_signal is not None:
                     context = MarketContext(
                         timestamp=t, spot_price=spot, strike_price=active_strike, tau_seconds=tau_sec,
