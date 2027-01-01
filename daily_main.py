@@ -24,10 +24,11 @@ import aiohttp
 
 from config.settings import SystemConfig
 from src.core.market_context import MarketContext
-from src.core.twap import contract_terms, oracle_twap, settlement_price, strike_price
+from src.core.twap import contract_terms, oracle_twap, strike_price
 from src.execution.clients import MockExecutionClient, PaperOrderQueue
 from src.execution.engine import LastMinuteRouter
 from src.execution.shadow_book import ShadowOrderBook
+from src.ingestion.basis_oracle import DELTA, BasisOracleFeed, basis_from_strike
 from src.ingestion.binance_feed import BinanceSpotFeed
 from src.ingestion.live_feeds import ChainlinkSpotFeed, ClobOrderBookFeed
 from src.ingestion.market_manager import MarketManager
@@ -40,6 +41,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 log = logging.getLogger("Daily")
 HDR = {"User-Agent": "Mozilla/5.0"}
 KLINES = "https://api.binance.com/api/v3/klines"
+CAL_SEC = 300       # cycle of the 5m markets, whose published strikes calibrate the rebuilt oracle
 
 
 class DailyOrchestrator:
@@ -49,8 +51,10 @@ class DailyOrchestrator:
         self.d = d
         self.recorder = DataRecorder(base_log_dir=config.LOG_DIR, strategy_name=f"daily_{d.MODEL}",
                                      run_id=f"live_{int(time.time())}", buffer_size=1000)
-        self.oracle = ChainlinkSpotFeed(config)    # prices and settles the contract
-        self.binance = BinanceSpotFeed(config)     # only its 1m klines, as the vol history
+        self.binance = BinanceSpotFeed(config)
+        # Without a Data Streams key the oracle is Binance scaled to the last published 5m strike
+        self.rebuilt = not config.polymarket.CHAINLINK_API_KEY
+        self.oracle = BasisOracleFeed(self.binance) if self.rebuilt else ChainlinkSpotFeed(config)
         self.book = ShadowOrderBook()
         self.client = MockExecutionClient(config, self.recorder, self.book)
         self.queue = PaperOrderQueue(self.client, config)
@@ -58,7 +62,7 @@ class DailyOrchestrator:
                                        max_qty=d.MAX_QTY, max_entries=d.MAX_ENTRIES,
                                        min_order_usd=config.arbitrage.MIN_ORDER_USD)
         self.model = DailyModel(d.MODEL)
-        self.venue = MarketManager(config)       # only for fetch_resolution
+        self.venue = MarketManager(config)       # only for fetch_resolution (outcomes and strikes)
         self.closes: Dict[int, float] = {}       # candle open (s) -> close, closed candles only
         self.event: Optional[dict] = None
         self.clob: Optional[ClobOrderBookFeed] = None
@@ -101,6 +105,22 @@ class DailyOrchestrator:
                 await asyncio.sleep(30.0)
                 await self._load_klines(session, int(time.time()) - 5 * 60)
 
+    async def _basis_loop(self) -> None:
+        """Recalibrate the rebuilt oracle on every 5m strike. The gap to Binance moved from 6 to 13 bp
+        in a week (63 $), and comparing plain Binance with K made every entry a YES until 2027-01-01."""
+        done = None
+        while True:
+            start = int(time.time()) // CAL_SEC * CAL_SEC
+            if start != done:
+                _, ptb = await self.venue.fetch_resolution(f"{self.config.TICKER.lower()}-updown-5m-{start}")
+                if ptb:
+                    done = start
+                    basis = basis_from_strike(self.oracle.raw, float(ptb), start)
+                    if basis:                # else keep the last one: it drifts by little in an hour
+                        self.oracle.basis = basis
+                        log.info(f"[BASIS] oracle {1e4 * (basis - 1):+.2f} bp from Binance")
+            await asyncio.sleep(20.0)
+
     def _refresh_model(self) -> None:
         self.model.update([self.closes[k] for k in sorted(self.closes)])
 
@@ -120,7 +140,7 @@ class DailyOrchestrator:
             m = ev[0]["markets"][0]
             end = dt.datetime.fromisoformat(m["endDate"].replace("Z", "+00:00")).timestamp()
             k = (ev[0].get("eventMetadata") or {}).get("priceToBeat")
-            if k is None:            # published a little after the start; rebuild it meanwhile
+            if k is None and not self.rebuilt:   # published a little after the start; rebuild it meanwhile
                 k = strike_price(self.oracle.ticks, start)
             if m.get("closed") or end <= now or k is None or not m.get("clobTokenIds"):
                 continue
@@ -135,16 +155,16 @@ class DailyOrchestrator:
         return self.oracle.price is not None and time.time() - self.oracle.last_updated < 10.0
 
     def _spot(self) -> Optional[float]:
-        """The oracle; Binance while the oracle is down (it needs PolyBolt credentials since the
-        RTDS move). Settlement then comes from the venue's official result, not our TWAP."""
-        if self._oracle_fresh:
-            return self.oracle.price
-        return self.binance.price if self.binance.is_fresh else None
+        """The oracle, or None. Never plain Binance: K is a Chainlink price and the two differ."""
+        if not self._oracle_fresh or (self.rebuilt and not self.oracle.basis):
+            return None
+        return self.oracle.price
 
     def _prob(self, spot: float, ev: dict, now: float) -> Optional[float]:
         """P(settlement TWAP >= K): the TWAP contract mapped onto a spot question (twap.py)."""
-        tau = ev["end"] - now
-        realized = oracle_twap(self.oracle.ticks, ev["end"] - 60.0, now) if tau < 60.0 else None
+        t = now + DELTA if self.rebuilt else now     # the rebuilt oracle is known DELTA ahead
+        tau = ev["end"] - t
+        realized = oracle_twap(self.oracle.ticks, ev["end"] - 60.0, t) if tau < 60.0 else None
         k_eff, tau_eff = contract_terms(ev["K"], spot, tau, realized)
         if k_eff <= 0.0:
             return 1.0
@@ -154,17 +174,18 @@ class DailyOrchestrator:
         ev, now = self.event, time.time()
         # the book's own age (exchange time), so a backlogged feed shows as stale and does not trade
         self._book_ts, self._book_n = exch_ts or now, getattr(self, "_book_n", 0) + 1
-        spot = self._spot()
-        if ev is None or now >= ev["end"] or spot is None:
+        if ev is None or now >= ev["end"]:
             return
         tau = ev["end"] - now
         ofi = self.book.update_book(bids, asks, is_snapshot, timestamp=now)   # always: deltas need the snapshot
         await self.queue.step(now)                   # orders in flight meet this book
-        if tau > self.d.TAU_MAX_SEC:                 # hours of book we would never use
+        spot = self._spot()
+        if tau > self.d.TAU_MAX_SEC or spot is None:   # hours of book we would never use, or no oracle
             return
         top_b, top_a = self.book.get_market_top_of_book()
         self.recorder.record_tick(now, spot, ofi, 0.0, bids, asks, top_bid=top_b, top_ask=top_a,
-                                  is_snapshot=is_snapshot, oracle_price=spot, ext_price=spot)
+                                  is_snapshot=is_snapshot, oracle_price=None if self.rebuilt else spot,
+                                  ext_price=self.binance.price)
         if self.d.TAU_MIN_SEC <= tau and now - self._p_ts >= 1.0:
             self._p = self._prob(spot, ev, now)
             self._p_ts = now
@@ -212,36 +233,21 @@ class DailyOrchestrator:
 
     # ── settlement ──────────────────────────────────────────────────────────
     async def _settle(self, ev: dict) -> None:
+        """Book the venue's own result: once a day there is no hurry to settle on our TWAP."""
         await asyncio.sleep(max(0.0, ev["end"] + 2.0 - time.time()))
-        final = settlement_price(self.oracle.ticks, ev["end"])
-        q_yes, q_no = self.client.positions.get("YES", 0.0), self.client.positions.get("NO", 0.0)
-        if final is None:
-            # oracle gap in the final minute: book it once the venue has resolved
-            for _ in range(40):
-                await asyncio.sleep(30.0)
-                official, _ptb = await self.venue.fetch_resolution(ev["slug"])
-                if official is not None:
-                    final = ev["K"] + (1.0 if official else -1.0)
-                    break
-            if final is None:
-                log.error(f"[SETTLE] {ev['slug']}: no oracle TWAP and no venue result, positions left open")
-                return
-        up = final >= ev["K"]
-        self.queue.settle(ev["end"], up, self.recorder.log_dir)
-        res = self.client.settle_positions(final, ev["K"], time.time())
-        log.info(f"[SETTLE] {ev['slug']}: TWAP {final:,.2f} vs K {ev['K']:,.2f} -> {'UP' if up else 'DOWN'} | "
-                 f"YES {q_yes:.1f} NO {q_no:.1f} | net {res['net_pnl']:+.2f} | cash {self.client.cash_balance:,.2f}")
-        if q_yes or q_no:
-            for _ in range(40):                      # venue is the truth; ~20 min at 30s
-                await asyncio.sleep(30.0)
-                official, _ptb = await self.venue.fetch_resolution(ev["slug"])
-                if official is None:
-                    continue
-                if official != up:
-                    delta = (1.0 if official else -1.0) * (q_yes - q_no)
-                    self.client.adjust_settlement(delta, time.time(), ev["K"], official,
-                                                  reason=f"{ev['slug']}: booked {'UP' if up else 'DOWN'}")
+        for _ in range(40):                          # ~20 min at 30s
+            await asyncio.sleep(30.0)
+            up, _ptb = await self.venue.fetch_resolution(ev["slug"])
+            if up is not None:
                 break
+        else:
+            log.error(f"[SETTLE] {ev['slug']}: no venue result, positions left open")
+            return
+        q_yes, q_no = self.client.positions.get("YES", 0.0), self.client.positions.get("NO", 0.0)
+        self.queue.settle(ev["end"], up, self.recorder.log_dir)
+        res = self.client.settle_positions(ev["K"] + (1.0 if up else -1.0), ev["K"], time.time())
+        log.info(f"[SETTLE] {ev['slug']}: K {ev['K']:,.2f} -> {'UP' if up else 'DOWN'} | "
+                 f"YES {q_yes:.1f} NO {q_no:.1f} | net {res['net_pnl']:+.2f} | cash {self.client.cash_balance:,.2f}")
 
     # ── dashboard ───────────────────────────────────────────────────────────
     def _push_state(self) -> None:
@@ -300,6 +306,8 @@ class DailyOrchestrator:
         await self.oracle.start()
         await self.binance.start()
         self._tasks.append(asyncio.create_task(self._kline_loop()))
+        if self.rebuilt:
+            self._tasks.append(asyncio.create_task(self._basis_loop()))
         if self.web:
             self._tasks.append(asyncio.create_task(self._web_loop()))
         async with aiohttp.ClientSession() as session:

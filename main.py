@@ -195,11 +195,13 @@ class LiveOrchestrator:
         logger.info("Orchestrator stopped cleanly.")
 
     async def _reconcile_settlement(self, slug: str, booked_up: bool, qty_yes: float,
-                                    qty_no: float, strike: float) -> None:
+                                    qty_no: float, strike: float, expiry: float, log_dir: str) -> None:
         """Poll Polymarket until the cycle resolves, then correct our booking if it differs.
 
         A YES contract pays 1 on Up and a NO contract pays 1 on Down, so flipping the outcome
         moves cash by (qty_yes - qty_no) in the direction of the official result.
+        The cycle's latency probes are written here too, with the official outcome: our own is
+        wrong exactly on the cycles the rule likes to trade (18 of 92 in the week of 2026-12-25).
         """
         for _ in range(40):                       # ~20 minutes at 30s
             await asyncio.sleep(30.0)
@@ -208,6 +210,7 @@ class LiveOrchestrator:
             official_up, ptb = await self.market_manager.fetch_resolution(slug)
             if official_up is None:
                 continue
+            self.paper_queue.settle(expiry, official_up, log_dir)
             ptb_note = f" official strike {ptb:,.2f} vs ours {strike:,.2f}." if ptb else ""
             if official_up == booked_up:
                 self.log_message("info", f"[Reconcile] {slug} booked {'UP' if booked_up else 'DOWN'}, "
@@ -221,6 +224,7 @@ class LiveOrchestrator:
             self.log_message("warning", f"[Reconcile] {slug} booked {'UP' if booked_up else 'DOWN'} but "
                                         f"venue paid {'UP' if official_up else 'DOWN'}: {delta:+.2f} USD.{ptb_note}")
             return
+        self.paper_queue.done.pop(expiry, None)   # outcome unknown: no payoff to write
         self.log_message("warning", f"[Reconcile] {slug} still unresolved after 20 min; booking left as is.")
 
     def _record_without_trading(self, t_now: float, bids, asks, is_snapshot: bool,
@@ -718,14 +722,14 @@ class LiveOrchestrator:
                             )
 
                             resolved_yes = settle_spot >= settlement_strike
-                            self.paper_queue.settle(expiry_time, resolved_yes, self.recorder.log_dir)
 
                             # Fail-safe: whatever we reconstructed, the venue's own resolution
                             # is the truth. Check it once it is published and correct the book.
-                            if has_position:
+                            if has_position or expiry_time in self.paper_queue.done:
                                 asyncio.create_task(self._reconcile_settlement(
                                     self.market_manager.get_slug_for_expiry(int(expiry_time)),
-                                    resolved_yes, qty_yes_open, qty_no_open, settlement_strike))
+                                    resolved_yes, qty_yes_open, qty_no_open, settlement_strike,
+                                    expiry_time, self.recorder.log_dir))
 
                             # ── Build rich log message ────────────────────────────────────────
                             verdict = "YES WON ✓" if resolved_yes else "YES LOST ✗"

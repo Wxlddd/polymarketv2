@@ -28,7 +28,9 @@ DAY = 86400
 # before it (no edge, about -3 c) is in scratch/nowcast_bt.py, so the clock restarts here.
 # That rule ran two hours: no Chainlink price from 12-21 16:59 UTC. Since 2026-12-25 12:20 UTC the oracle is
 # rebuilt from Binance (src/ingestion/basis_oracle.py), so the clock restarts once more.
-VALID_SINCE = {"merton": 1798201200.0}
+# Daily: until 2027-01-01 19:00 UTC plain Binance was compared with a Chainlink strike (6-13 bp apart),
+# so every entry was a YES; since then on the rebuilt oracle too.
+VALID_SINCE = {"merton": 1798201200.0, "daily_fhs": 1798830000.0, "daily_brownian": 1798830000.0}
 EDGES = (0.0, 0.1, 0.25, 0.3, 0.4, 1.01)     # buckets of |p - touch| at the signal
 
 
@@ -90,32 +92,38 @@ def by_edge(log_dir=LOG_DIR):
 
 def summarise(runs, now):
     total = day = 0.0
-    settles = []                      # per-settlement net result, for hit rate and t
+    cycles = []                       # per-cycle net result at the official outcome, for hit rate and t
     entries = entries_day = 0
     for rows in runs:
         cap0 = CAPITAL
         before = CAPITAL
+        settles = defaultdict(float)  # strike (one per cycle) -> net result
         for r in rows:
             ts, cap = float(r["timestamp"]), float(r["capital"])
             if r["side"].startswith("BUY"):
                 entries += 1
                 entries_day += ts >= now - DAY
             if r["side"].startswith("SETTLE"):
-                settles.append(cap - cap0)
-                cap0 = cap
+                if r["side"] == "SETTLE_ADJUST":      # the venue's correction belongs to its own cycle, not a new one
+                    settles[r.get("strike")] += float(r["pnl"])
+                    cap0 += float(r["pnl"])
+                else:
+                    settles[r.get("strike")] += cap - cap0
+                    cap0 = cap
             if ts < now - DAY:
                 before = cap
+        cycles += settles.values()
         last = float(rows[-1]["capital"])
         total += last - CAPITAL
         day += last - before
     t = None
-    if len(settles) > 2:
-        m = sum(settles) / len(settles)
-        sd = math.sqrt(sum((x - m) ** 2 for x in settles) / (len(settles) - 1))
-        t = m / (sd / math.sqrt(len(settles))) if sd > 0 else None
-    wins = sum(x > 0 for x in settles)
+    if len(cycles) > 2:
+        m = sum(cycles) / len(cycles)
+        sd = math.sqrt(sum((x - m) ** 2 for x in cycles) / (len(cycles) - 1))
+        t = m / (sd / math.sqrt(len(cycles))) if sd > 0 else None
+    wins = sum(x > 0 for x in cycles)
     return dict(total=total, day=day, entries=entries, entries_day=entries_day,
-                n=len(settles), wins=wins, t=t)
+                n=len(cycles), wins=wins, t=t)
 
 
 def latency(log_dir=LOG_DIR):
@@ -183,17 +191,19 @@ def send(msg):
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         import tempfile
+        VALID_SINCE.clear()            # the sample data below has old dates
         d = tempfile.mkdtemp()
         run = os.path.join(d, "2026-12-12", "daily_fhs", "live_1")
         os.makedirs(run)
         now = 1_800_000_000
         with open(os.path.join(run, "trades.csv"), "w", newline="") as f:
             w = csv.writer(f)
-            w.writerow(["timestamp", "side", "capital"])
-            w.writerow([now - 2 * DAY, "BUY_YES", 9950])
-            w.writerow([now - 2 * DAY + 60, "SETTLE_YES", 10040])     # +40 two days ago
-            w.writerow([now - 3600, "BUY_NO", 10000])
-            w.writerow([now - 3000, "SETTLE_NO", 9980])               # -60 in the last day
+            w.writerow(["timestamp", "side", "strike", "pnl", "capital"])
+            w.writerow([now - 2 * DAY, "BUY_YES", 1, 0, 9950])
+            w.writerow([now - 2 * DAY + 60, "SETTLE_YES", 1, 0, 10040])    # +40 two days ago
+            w.writerow([now - 3600, "BUY_NO", 2, 0, 10000])
+            w.writerow([now - 3000, "SETTLE_NO", 2, 0, 10080])             # booked as a +40 win...
+            w.writerow([now - 2900, "SETTLE_ADJUST", 2, -100, 9980])       # ...the venue says -60: still one cycle
         s = summarise(load(d)["daily_fhs"], now)
         assert (round(s["total"]), round(s["day"]), s["n"], s["wins"], s["entries_day"]) == (-20, -60, 2, 1, 1), s
         with open(os.path.join(run, "probes.csv"), "w", newline="") as f:

@@ -8,9 +8,16 @@ missing. The reconciliation step covers what the reconstruction cannot.
 
     PYTHONPATH=. uv run python tests/verify_settlement.py
 """
+import asyncio
+import csv
+import os
+import tempfile
+from types import SimpleNamespace
+
+import main as live
 from config.settings import SystemConfig
 from src.core.twap import TWAP_SINCE, contract_terms, oracle_twap, settlement_price, strike_price
-from src.execution.clients import MockExecutionClient
+from src.execution.clients import MockExecutionClient, PaperOrderQueue
 from src.execution.shadow_book import ShadowOrderBook
 
 
@@ -77,6 +84,27 @@ def main():
     c.adjust_settlement(delta_cash=0.0, timestamp=1.0, strike=100.0, official_up=True)
     assert c.cash_balance == cash0 and not c.recorder.rows
     print("[OK] no correction when the booking already matches the venue")
+
+    # 7. Probes carry the venue's outcome, not our booking, also when nothing was filled.
+    c = client()
+    q = PaperOrderQueue(c, c.config)
+    q.done[300.0] = [[1.0, 300.0, "BUY_NO", 0.4, 100.0, 0, 0.0, 100.0, 0.6, 0.01]]
+    answers = iter([(None, None), (True, 100.0)])
+
+    async def resolution(slug):
+        return next(answers)
+    orch = SimpleNamespace(is_running=True, client=c, paper_queue=q, log_message=lambda *a: None,
+                           market_manager=SimpleNamespace(fetch_resolution=resolution))
+    real, d = asyncio.sleep, tempfile.mkdtemp()
+    live.asyncio.sleep = lambda s: real(0)
+    try:
+        asyncio.run(live.LiveOrchestrator._reconcile_settlement(orch, "x", False, 0.0, 0.0, 100.0, 300.0, d))
+    finally:
+        live.asyncio.sleep = real
+    with open(os.path.join(d, "probes.csv"), newline="") as f:
+        (row,) = csv.DictReader(f)
+    assert float(row["payoff"]) == 0.0 and not q.done, row
+    print("[OK] booked DOWN / venue UP: the NO probe is written as a loss")
 
     print("\n=== Settlement verified ===")
 

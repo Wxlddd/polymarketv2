@@ -17,6 +17,7 @@ uv run python run_backtest.py --start "2026-09-17 10:00:00" --end "2026-09-17 12
 PYTHONPATH=. uv run python tests/verify_phase3.py           # pricer + vol calibrator
 PYTHONPATH=. uv run python tests/verify_last_minute.py      # router -> paper client -> settlement
 PYTHONPATH=. uv run python tests/verify_settlement.py       # TWAP strike/settlement + venue reconciliation
+PYTHONPATH=. uv run python tests/verify_daily.py            # daily bot: rebuilt oracle, venue settlement
 uv run python src/core/twap.py                              # contract convention + last-minute model
 
 uv run python daily_main.py                      # paper trading on the daily TWAP market
@@ -86,7 +87,7 @@ Series `btc-up-or-down-daily`. Since 2026-11-18 the event is `btc-updown-1d-<sta
 
 ## Oracle feed (PolyBolt)
 
-Polymarket moved the RTDS price topics to PolyBolt (`wss://ws-live-v2.polymarket.com/ws`): every channel needs CLOB L2 credentials (`CLOB_API_KEY`, `CLOB_API_SECRET`, `CLOB_API_PASSPHRASE`, regenerate with `tools/clob_creds.py`). The docs also require a Chainlink Data Streams key for the Chainlink provider; enforced since 2026-12-21 16:59 UTC (`chainlink_key_required`, status 4010): without `CHAINLINK_API_KEY` no Chainlink price arrives. 5m recordings from then to 2026-12-25 12:20 have a frozen `oracle_price`; later ones have it null and `spot_price` = Binance × basis. The Chainlink arms of `nowcast_bt.py` need the real one. Measured from the VM: chainlink, pyth and binance each push 1 update/s; Chainlink arrives ~0.9 s after its own timestamp, Pyth ~0.14 s. `main.py` then runs on `BasisOracleFeed`; `daily_main.py` falls back to the plain Binance mid and Gamma's outcome. `tests/verify_polybolt_parse.py` checks the message parsing.
+Polymarket moved the RTDS price topics to PolyBolt (`wss://ws-live-v2.polymarket.com/ws`): every channel needs CLOB L2 credentials (`CLOB_API_KEY`, `CLOB_API_SECRET`, `CLOB_API_PASSPHRASE`, regenerate with `tools/clob_creds.py`). The docs also require a Chainlink Data Streams key for the Chainlink provider; enforced since 2026-12-21 16:59 UTC (`chainlink_key_required`, status 4010): without `CHAINLINK_API_KEY` no Chainlink price arrives. 5m recordings from then to 2026-12-25 12:20 have a frozen `oracle_price`; later ones have it null and `spot_price` = Binance × basis. The Chainlink arms of `nowcast_bt.py` need the real one. Measured from the VM: chainlink, pyth and binance each push 1 update/s; Chainlink arrives ~0.9 s after its own timestamp, Pyth ~0.14 s. `main.py` then runs on `BasisOracleFeed`; `daily_main.py` uses the same rebuilt oracle, recalibrated every 5 min on the strike of the current 5m market (until 2027-01-01 19:00 UTC it compared plain Binance with the Chainlink strike: 6–13 bp too high, every entry a YES), and books Gamma's outcome. `tests/verify_polybolt_parse.py` checks the message parsing.
 
 ## Server (24/7 paper)
 
@@ -105,7 +106,7 @@ Polymarket moved the RTDS price topics to PolyBolt (`wss://ws-live-v2.polymarket
 - **Cycle timing is config-driven.** Every boundary computation uses `CYCLE_DURATION_SEC` (`MarketManager.cycle_duration_sec` in `main.py`, `config.polymarket.CYCLE_DURATION_SEC` in the runner). Never hard-code 300.
 - **Hawkes intensities are time-integrated in the CF.** `integrated_expected_intensity()` replaces `lambda * tau`; passing raw `lambda * tau` re-introduces the horizon-amplification bug.
 - **`ExecutionEngine` and `LastMinuteRouter` use `__slots__`.** Add a slot before assigning a new attribute.
-- **Settlement is reconciled with the venue.** After each settlement `_reconcile_settlement` polls Gamma and books a `SETTLE_ADJUST` row when the official outcome differs from the reconstructed one.
+- **Settlement is reconciled with the venue.** After each settlement `_reconcile_settlement` polls Gamma, books a `SETTLE_ADJUST` row when the official outcome differs from the reconstructed one, and only then writes the cycle's `probes.csv` rows, so `payoff` is always official. It matters: the rebuilt oracle is wrong in under 1% of all cycles but was wrong in 20 of the 166 the rule signalled on (2026-12-25..2027-01-01), always against us. Payoffs recorded before 2027-01-01 19:00 UTC were ours; the 5m ones from 2026-12-25 12:20 were rewritten on the VM with the official outcome (`probes.csv.bak` keeps the original).
 
 ## History worth knowing
 
