@@ -511,6 +511,15 @@ class LiveOrchestrator:
         await self.paper_queue.step(t_now)
         top_b, top_a = self.shadow_book.get_market_top_of_book()
 
+        # Record tick: raw update (for replay) + reconciled top of book + snapshot flag.
+        # Before the strike guard: the strike is published ~100 s into the cycle, and the market's own
+        # snapshot and the first minutes were lost to replay from 2026-12-21 to 2027-01-01.
+        self.recorder.record_tick(t_now, spot, ofi, getattr(self, "_vol", 0.0), bids, asks,
+                                  top_bid=top_b, top_ask=top_a, is_snapshot=is_snapshot,
+                                  oracle_price=None if self.rebuilt else oracle_spot,
+                                  ext_price=self.binance_feed.price if self.binance_feed else None,
+                                  exchange_ts=exch_ts)
+
         # Resolve active Strike Price only after the cycle has actually started
         if self.strike_manager and (self.strike_manager.presumed_strike is None or self.strike_manager.presumed_strike == 0.0):
             if self.market_manager.current_expiry is not None:
@@ -539,13 +548,6 @@ class LiveOrchestrator:
             q_no = self.client.positions.get("NO", 0.0)
             self.log_message("warning", f"POSITION_60S_BEFORE_SETTLE: Net Position: {q_yes - q_no} (YES: {q_yes}, NO: {q_no})")
             self.logged_60s_position = True
-
-        # Record tick: raw update (for replay) + reconciled top of book + snapshot flag
-        self.recorder.record_tick(t_now, spot, ofi, getattr(self, "_vol", 0.0), bids, asks,
-                                  top_bid=top_b, top_ask=top_a, is_snapshot=is_snapshot,
-                                  oracle_price=None if self.rebuilt else oracle_spot,
-                                  ext_price=self.binance_feed.price if self.binance_feed else None,
-                                  exchange_ts=exch_ts)
 
         # ── Last-minute rule: priced off the oracle alone, exactly as backtested ──
         lm = self.engine.execution_router

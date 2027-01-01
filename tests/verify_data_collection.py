@@ -178,6 +178,20 @@ def main():
     assert not priced3, "priced without a strike"
     print("[OK] no strike yet -> book still recorded, still not priced")
 
+    # Cycle under way, strike not published yet (the first ~100 s of every cycle without Chainlink).
+    async def step(now):
+        pass
+    recorder4 = CountingRecorder()
+    orch4, priced4 = make_waiting_orchestrator(recorder4)
+    expiry = time.time() + 250.0
+    orch4.rebuilt, orch4.paper_queue = True, SimpleNamespace(step=step, busy=False)
+    orch4.strike_manager = SimpleNamespace(expiration_timestamp=expiry, presumed_strike=None, get_strike=lambda *a: None)
+    orch4.market_manager = SimpleNamespace(current_expiry=expiry, cycle_duration_sec=300)
+    orch4._own_strike, orch4._pricing_spot = lambda s: None, lambda s: s
+    asyncio.run(LiveOrchestrator._clob_callback(orch4, BIDS, ASKS, True, time.time()))
+    assert len(recorder4.ticks) == 1 and recorder4.ticks[0]["is_snapshot"] and not priced4, recorder4.ticks
+    print("[OK] strike not published yet -> the cycle's first book is recorded, not priced")
+
     check_tick_segments()
     check_age_flush()
 
